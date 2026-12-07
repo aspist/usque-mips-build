@@ -1,0 +1,36 @@
+name: 编译 usque (mipsle softfloat for MT7621)
+on:
+  workflow_dispatch:    # 手动触发
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出 usque 源码
+        uses: actions/checkout@v4
+        with:
+          repository: Diniboy1123/usque
+          ref: v4.2.1
+
+      - name: 设置 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: 交叉编译 mipsle + softfloat
+        env:
+          GOOS: linux
+          GOARCH: mipsle
+          GOMIPS: softfloat
+          CGO_ENABLED: 0
+        run: |
+          go build -trimpath -ldflags="-s -w -X github.com/Diniboy1123/usque/cmd.version=v4.2.1" -o usque .
+          file usque
+          ls -lh usque
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: usque-mipsle-softfloat
+          path: usque
+          retention-days: 30
