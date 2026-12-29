@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Apply OpenWrt (CR6608 / OpenWrt 25.12) Agent port patches in the builder.
+
+Usage: python3 apply_openwrt_agent.py <checkout-dir> <port-assets/agent-dir>
+
+Every replacement is asserted against its exact anchor so an upstream change
+fails the build loudly instead of silently producing a broken Agent. The
+upstream desktop Linux code in the git repository is never modified.
+"""
+from __future__ import annotations
+
+import pathlib
+import shutil
+import sys
+
+ROOT = pathlib.Path(sys.argv[1]).resolve()
+ASSETS = pathlib.Path(sys.argv[2]).resolve()
+
+
+def sub(rel: str, old: str, new: str, count: int = 1) -> None:
+    path = ROOT / rel
+    text = path.read_text(encoding="utf-8")
+    found = text.count(old)
+    assert found >= count, f"anchor missing in {rel} ({found} < {count}): {old[:120]!r}"
+    path.write_text(text.replace(old, new, count), encoding="utf-8")
+    print(f"patched {rel}: {old.splitlines()[0][:70]}")
+
+
+# ---------------------------------------------------------------------------
+# 1. Protobuf enums: additive values for the OpenWrt DNS/command adapters.
+# ---------------------------------------------------------------------------
+sub(
+    "proto/usque/agent/v1/agent.proto",
+    "  LINUX_DNS_BACKEND_NETWORK_MANAGER = 2;\n}",
+    "  LINUX_DNS_BACKEND_NETWORK_MANAGER = 2;\n"
+    "  LINUX_DNS_BACKEND_OPENWRT_DNSMASQ = 3;\n}",
+)
+sub(
+    "proto/usque/agent/v1/agent.proto",
+    "  LINUX_COMMAND_ADAPTER_BUSCTL = 2;\n}",
+    "  LINUX_COMMAND_ADAPTER_BUSCTL = 2;\n"
+    "  LINUX_COMMAND_ADAPTER_OPENWRT_UCI = 3;\n"
+    "  LINUX_COMMAND_ADAPTER_OPENWRT_INIT = 4;\n}",
+)
+
+# ---------------------------------------------------------------------------
+# 2. Fixed paths and module registration.
+#    /run and /var are symlinks into tmpfs on OpenWrt; strict root-owned
+#    parent checks therefore require the real /etc/usque-engine directory.
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-agent/src/linux/mod.rs",
+    """pub mod network;
+pub mod server;
+pub mod transport;
+
+pub const SOCKET_PATH: &str = "/run/usque/agent.sock";
+pub const INSTALL_RECORD_PATH: &str = "/etc/usque/install.json";
+pub const ENGINE_PATH: &str = "/usr/lib/usque/usque-engine";
+pub const JOURNAL_PATH: &str = "/var/lib/usque/agent-linux.json";""",
+    """pub mod network;
+pub mod openwrt_dns;
+pub mod server;
+pub mod transport;
+
+// OpenWrt keeps all runtime state inside the root-owned 0700 Engine directory;
+// /run -> /var/run -> /tmp/run are symlinks and fail strict parent checks.
+pub const SOCKET_PATH: &str = "/etc/usque-engine/agent.sock";
+pub const INSTALL_RECORD_PATH: &str = "/etc/usque-engine/install.json";
+pub const ENGINE_PATH: &str = "/usr/bin/usque-engine";
+pub const JOURNAL_PATH: &str = "/etc/usque-engine/agent-linux.json";""",
+)
+shutil.copyfile(
+    ASSETS / "openwrt_dns.rs",
+    ROOT / "crates/usque-agent/src/linux/openwrt_dns.rs",
+)
+
+# ---------------------------------------------------------------------------
+# 3. Command adapter: UCI + dnsmasq init script replace systemd D-Bus tools.
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-agent/src/linux/command.rs",
+    'const BUSCTL_CANDIDATES: &[&str] = &["/usr/bin/busctl"];',
+    'const BUSCTL_CANDIDATES: &[&str] = &["/usr/bin/busctl"];\n'
+    'const UCI_CANDIDATES: &[&str] = &["/sbin/uci", "/usr/bin/uci", "/usr/sbin/uci"];\n'
+    'const DNSMASQ_INIT_CANDIDATES: &[&str] = &["/etc/init.d/dnsmasq"];',
+)
+sub(
+    "crates/usque-agent/src/linux/command.rs",
+    """pub enum Tool {
+    Nft,
+    Busctl,
+}""",
+    """pub enum Tool {
+    Nft,
+    Busctl,
+    Uci,
+    DnsmasqInit,
+}""",
+)
+sub(
+    "crates/usque-agent/src/linux/command.rs",
+    """            Self::Busctl => BUSCTL_CANDIDATES,
+        }
+    }""",
+    """            Self::Busctl => BUSCTL_CANDIDATES,
+            Self::Uci => UCI_CANDIDATES,
+            Self::DnsmasqInit => DNSMASQ_INIT_CANDIDATES,
+        }
+    }""",
+)
+sub(
+    "crates/usque-agent/src/linux/command.rs",
+    """            Self::Busctl => LinuxCommandAdapter::Busctl,
+        }
+    }""",
+    """            Self::Busctl => LinuxCommandAdapter::Busctl,
+            Self::Uci => LinuxCommandAdapter::OpenwrtUci,
+            Self::DnsmasqInit => LinuxCommandAdapter::OpenwrtInit,
+        }
+    }""",
+)
+
+# ---------------------------------------------------------------------------
+# 4. Caller policy: mipsel + apk install record, root Engine on OpenWrt.
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-agent/src/linux/auth.rs",
+    """            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            _ => {""",
+    """            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            "mips" => "mips",
+            _ => {""",
+)
+sub(
+    "crates/usque-agent/src/linux/auth.rs",
+    '|| !matches!(self.format.as_str(), "deb" | "rpm" | "appimage")',
+    '|| !matches!(self.format.as_str(), "deb" | "rpm" | "appimage" | "apk")',
+)
+sub(
+    "crates/usque-agent/src/linux/auth.rs",
+    """        if peer.uid == 0 {
+            return Err(denied(
+                Rejection::RootCaller,
+                "the Engine must run as a regular user",
+            ));
+        }
+        // A pidfd pins the process independently of PID reuse.""",
+    """        // OpenWrt has no unprivileged service account: Engine and Agent both
+        // run as root. Caller integrity is still enforced by the exact
+        // installed Engine digest, /proc/<pid>/exe inode and executable maps.
+        // A pidfd pins the process independently of PID reuse.""",
+)
+
+# ---------------------------------------------------------------------------
+# 5. DnsReceipt: journaled OpenWrt dnsmasq upstream snapshot.
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-agent/src/linux/dns.rs",
+    """pub enum DnsReceipt {
+    #[default]
+    Resolved,
+    NetworkManager {
+        previous: GlobalDns,
+    },
+}""",
+    """pub enum DnsReceipt {
+    #[default]
+    Resolved,
+    NetworkManager {
+        previous: GlobalDns,
+    },
+    OpenWrt {
+        previous: OpenWrtDns,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWrtDns {
+    pub servers: Vec<String>,
+    pub noresolv: Option<String>,
+}""",
+)
+
+# ---------------------------------------------------------------------------
+# 6. NativeBackend: replace systemd-resolved with OpenWrt dnsmasq UCI.
+#    nftables JSON guard and raw netlink TUN/routes are shared unchanged.
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    """        command::resolve(Tool::Nft)?;
+        command::resolve(Tool::Busctl)?;
+        Ok(())""",
+    """        command::resolve(Tool::Nft)?;
+        command::resolve(Tool::Uci)?;
+        command::resolve(Tool::DnsmasqInit)?;
+        Ok(())""",
+)
+sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    "        resources.dns = select_dns_backend(active_resolver(), super::dns::capture_network_manager)?;",
+    "        resources.dns = super::openwrt_dns::probe()?;",
+)
+sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    """                match &resources.dns {
+                    super::dns::DnsReceipt::Resolved => configure_dns(resources, plan)?,
+                    super::dns::DnsReceipt::NetworkManager { previous } => {
+                        super::dns::apply_network_manager(previous, &plan.dns_servers)?
+                    }
+                }""",
+    """                match &resources.dns {
+                    super::dns::DnsReceipt::OpenWrt { previous } => {
+                        super::openwrt_dns::apply(previous, &plan.dns_servers)?
+                    }
+                    _ => return Err(unavailable("unexpected OpenWrt DNS receipt")),
+                }""",
+)
+sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    """            Step::Dns => match &resources.dns {
+                super::dns::DnsReceipt::Resolved => restore_dns(resources, plan)?,
+                super::dns::DnsReceipt::NetworkManager { previous } => {
+                    super::dns::restore_network_manager(previous, &plan.dns_servers)?
+                }
+            },""",
+    """            Step::Dns => match &resources.dns {
+                super::dns::DnsReceipt::OpenWrt { previous } => {
+                    super::openwrt_dns::restore(previous, &plan.dns_servers)?
+                }
+                _ => return Err(unavailable("unexpected OpenWrt DNS receipt")),
+            },""",
+)
+sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    """            match backend {
+                super::dns::DnsReceipt::Resolved => LinuxDnsBackend::Resolved,
+                super::dns::DnsReceipt::NetworkManager { .. } => LinuxDnsBackend::NetworkManager,
+            },""",
+    """            match backend {
+                super::dns::DnsReceipt::Resolved => LinuxDnsBackend::Resolved,
+                super::dns::DnsReceipt::NetworkManager { .. } => LinuxDnsBackend::NetworkManager,
+                super::dns::DnsReceipt::OpenWrt { .. } => LinuxDnsBackend::OpenwrtDnsmasq,
+            },""",
+)
+sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    """fn physical_snapshot_inner(backend: &super::dns::DnsReceipt) -> io::Result<Vec<PhysicalInterface>> {
+    let mut interfaces = network::physical_interfaces()?;
+    match backend {""",
+    """fn physical_snapshot_inner(backend: &super::dns::DnsReceipt) -> io::Result<Vec<PhysicalInterface>> {
+    if matches!(backend, super::dns::DnsReceipt::OpenWrt { .. }) {
+        let dns = super::openwrt_dns::physical_dns()?;
+        let mut interfaces = network::physical_interfaces()?;
+        for link in &mut interfaces {
+            link.dns_servers = dns.clone();
+        }
+        return Ok(interfaces);
+    }
+    let mut interfaces = network::physical_interfaces()?;
+    match backend {""",
+)
+sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    """        let dns = match &resources.dns {
+            super::dns::DnsReceipt::Resolved => (|| {""",
+    """        let dns = match &resources.dns {
+            super::dns::DnsReceipt::OpenWrt { .. } => super::openwrt_dns::inspect(plan),
+            super::dns::DnsReceipt::Resolved => (|| {""",
+)
+sub(
+    "crates/usque-agent/src/linux/coordinator.rs",
+    """                        super::dns::DnsReceipt::NetworkManager { .. } => {
+                            usque_ipc::agent_v1::LinuxDnsBackend::NetworkManager
+                        }
+                    } as i32;""",
+    """                        super::dns::DnsReceipt::NetworkManager { .. } => {
+                            usque_ipc::agent_v1::LinuxDnsBackend::NetworkManager
+                        }
+                        super::dns::DnsReceipt::OpenWrt { .. } => {
+                            usque_ipc::agent_v1::LinuxDnsBackend::OpenwrtDnsmasq
+                        }
+                    } as i32;""",
+)
+
+# ---------------------------------------------------------------------------
+# 6b. OpenWrt router LAN offload: policy-route br-lan ingress into the owned
+#     TUN table, NAT LAN clients into the single WARP address, and keep the
+#     forward kill switch (only LAN<->TUN and conntrack replies are accepted).
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-agent/src/linux/firewall.rs",
+    """    // Forwarding must not bypass the host output policy, including IPv6.
+    commands.push(json!({"add":{"chain":{"family":"inet","table":table,"name":"forward","type":"filter","hook":"forward","prio":-200,"policy":"drop"}}}));
+    json!({"nftables":commands})""",
+    """    // Forwarding must not bypass the host output policy, including IPv6.
+    commands.push(json!({"add":{"chain":{"family":"inet","table":table,"name":"forward","type":"filter","hook":"forward","prio":-200,"policy":"drop"}}}));
+    // OpenWrt is a router: permit LAN clients through the owned TUN and
+    // conntrack replies, while still dropping any direct LAN->WAN leak.
+    commands.push(rule(
+        table,
+        "forward",
+        vec![
+            matches(json!({"ct":{"key":"state"}}), json!(["established", "related"])),
+            json!({"accept":null}),
+        ],
+    ));
+    commands.push(rule(
+        table,
+        "forward",
+        vec![
+            matches(json!({"meta":{"key":"iifname"}}), json!("br-lan")),
+            matches(json!({"meta":{"key":"oifname"}}), json!(resources.interface_name)),
+            json!({"accept":null}),
+        ],
+    ));
+    commands.push(rule(
+        table,
+        "forward",
+        vec![
+            matches(json!({"meta":{"key":"iifname"}}), json!("br-lan")),
+            matches(json!({"meta":{"key":"oifname"}}), json!("br-lan")),
+            json!({"accept":null}),
+        ],
+    ));
+    // Single assigned WARP address: masquerade LAN sources leaving via TUN.
+    commands.push(json!({"add":{"chain":{"family":"inet","table":table,"name":"postrouting","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}}));
+    commands.push(rule(
+        table,
+        "postrouting",
+        vec![
+            matches(json!({"meta":{"key":"oifname"}}), json!(resources.interface_name)),
+            json!({"masquerade":null}),
+        ],
+    ));
+    json!({"nftables":commands})""",
+)
+
+sub(
+    "crates/usque-agent/src/linux/network.rs",
+    """        request_ack(RTM_NEWRULE, CREATE_EXCLUSIVE, rule(resources, family))?;
+    }
+    Ok(())
+}""",
+    """        request_ack(RTM_NEWRULE, CREATE_EXCLUSIVE, rule(resources, family))?;
+        request_ack(RTM_NEWRULE, CREATE_EXCLUSIVE, lan_rule(resources, family))?;
+    }
+    Ok(())
+}""",
+)
+sub(
+    "crates/usque-agent/src/linux/network.rs",
+    """                if table != resources.route_table
+                    && !(kind == RTM_GETRULE && priority == Some(resources.rule_priority))
+                {""",
+    """                if table != resources.route_table
+                    && !(kind == RTM_GETRULE
+                        && matches!(
+                            priority,
+                            Some(p) if p == resources.rule_priority || p == resources.rule_priority + 1
+                        ))
+                {""",
+)
+sub(
+    "crates/usque-agent/src/linux/network.rs",
+    """        let expected_rules = if expected_active {
+            vec![canonical_route(
+                rule(resources, family),
+                true,
+                loopback_index,
+            )?]
+        } else {
+            Vec::new()
+        };""",
+    """        let expected_rules = if expected_active {
+            vec![
+                canonical_route(rule(resources, family), true, loopback_index)?,
+                canonical_route(lan_rule(resources, family), true, loopback_index)?,
+            ]
+        } else {
+            Vec::new()
+        };""",
+)
+sub(
+    "crates/usque-agent/src/linux/network.rs",
+    """        remove_exact(RTM_DELRULE, rule(resources, family))?;""",
+    """        remove_exact(RTM_DELRULE, rule(resources, family))?;
+        remove_exact(RTM_DELRULE, lan_rule(resources, family))?;""",
+)
+sub(
+    "crates/usque-agent/src/linux/network.rs",
+    """fn required_index(resources: &Resources) -> io::Result<u32> {""",
+    """/// OpenWrt router ingress rule: send LAN client traffic into the owned TUN
+/// table. RFC1918 exclusions are throw routes there, so LAN stays direct.
+fn lan_rule(resources: &Resources, family: u8) -> Vec<u8> {
+    let mut payload = vec![family, 0, 0, 0, 0, 0, 0, 1];
+    payload.extend_from_slice(&0_u32.to_ne_bytes());
+    attribute(
+        &mut payload,
+        6,
+        &(resources.rule_priority + 1).to_ne_bytes(),
+    );
+    attribute(&mut payload, 3, b"br-lan\\0");
+    attribute(&mut payload, 15, &resources.route_table.to_ne_bytes());
+    attribute(&mut payload, 21, &[ROUTE_PROTOCOL]);
+    payload
+}
+
+fn required_index(resources: &Resources) -> io::Result<u32> {""",
+)
+
+# ---------------------------------------------------------------------------
+# 7. Agent server: lock path and root-only socket permissions.
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-agent/src/linux/server.rs",
+    'let path = Path::new("/run/usque/agent.lock");',
+    'let path = Path::new("/etc/usque-engine/agent.lock");',
+)
+sub(
+    "crates/usque-agent/src/linux/server.rs",
+    "fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o666))?;",
+    "fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o600))?;",
+)
+
+# ---------------------------------------------------------------------------
+# 8. Engine side: match agent socket, observation paths, MIPS seccomp arch.
+# ---------------------------------------------------------------------------
+sub(
+    "crates/usque-engine/src/linux_agent.rs",
+    'pub(crate) const SOCKET_PATH: &str = "/run/usque/agent.sock";',
+    'pub(crate) const SOCKET_PATH: &str = "/etc/usque-engine/agent.sock";',
+)
+sub(
+    "crates/usque-engine/src/linux_agent.rs",
+    '        for path in [Path::new("/run"), Path::new("/run/usque")] {',
+    '        for path in [Path::new("/etc"), Path::new("/etc/usque-engine")] {',
+)
+sub(
+    "crates/usque-engine/src/linux_service.rs",
+    'let runtime_directory = present("/run/usque", |m| m.is_dir() && m.mode() & 0o022 == 0);',
+    'let runtime_directory = present("/etc/usque-engine", |m| m.is_dir() && m.mode() & 0o022 == 0);',
+)
+sub(
+    "crates/usque-engine/src/linux_service.rs",
+    'agent_file: present("/usr/lib/usque/usque-agent", |m| {',
+    'agent_file: present("/usr/bin/usque-agent", |m| {',
+)
+sub(
+    "crates/usque-engine/src/linux_observation.rs",
+    '"/etc/usque/install.json"',
+    '"/etc/usque-engine/install.json"',
+)
+sub(
+    "crates/usque-engine/src/tunnel_host/sandbox.rs",
+    """    let arch = if cfg!(target_arch = "x86_64") {
+        0xc000003e
+    } else {
+        0xc00000b7
+    };""",
+    """    let arch = if cfg!(target_arch = "x86_64") {
+        0xc000_003e
+    } else if cfg!(target_arch = "mips") {
+        0x4000_0008 // AUDIT_ARCH_MIPSEL
+    } else {
+        0xc000_00b7
+    };""",
+)
+sub(
+    "crates/usque-engine/src/tunnel_host/sandbox.rs",
+    "jump(0x15, libc::SYS_io_uring_setup as u32, 0, 1),",
+    "// asm-generic io_uring_setup; libc omits the alias on some MIPS targets\n        jump(0x15, 425_u32, 0, 1),",
+)
+
+print("all OpenWrt Agent patches applied cleanly")
