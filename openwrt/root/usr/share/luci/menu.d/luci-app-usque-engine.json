@@ -1,6 +1,6 @@
 {
   "admin/services/usque-engine": {
-    "title": "usque Engine (Rust)",
+    "title": "Usque",
     "order": 61,
     "action": {
       "type": "view",
