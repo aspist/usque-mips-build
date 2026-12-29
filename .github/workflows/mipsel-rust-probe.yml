@@ -87,7 +87,8 @@ jobs:
           echo "AR_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
           echo "TARGET_CFLAGS=-pipe -mno-branch-likely -mips32r2 -mtune=24kc -msoft-float" >> "$GITHUB_ENV"
-          MUSL_INC=$(dirname "$(find "$SDK" -type f -path '*/include/sys/types.h' | head -1)")
+          TYPES=$(find "$SDK" -type f -path '*/include/sys/types.h' | head -1)
+          MUSL_INC=$(dirname "$(dirname "$TYPES")")
           TOOLCHAIN_SYSROOT=$(dirname "$MUSL_INC")
           echo "musl include: $MUSL_INC"
           echo "clang sysroot: $TOOLCHAIN_SYSROOT"
