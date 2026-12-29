@@ -19,7 +19,8 @@ use usque_ipc::{
     v1::{
         ConnectRequest, ControlRequest, ControlResponse, DisconnectRequest,
         GetCapabilitiesRequest, GetInitialIdentityStateRequest, GetStatusRequest,
-        ListProfilesRequest, ProvisionIdentityRequest, RetryRequest, control_request,
+        ListProfilesRequest, ProvisionIdentityRequest, RetryRequest, ZeroTrustEnrollment,
+        control_request,
     },
 };
 
@@ -128,7 +129,7 @@ async fn main() -> ExitCode {
     let command = match args.next() {
         Some(command) => command,
         None => {
-            eprintln!("usage: usque-ctl <status|capabilities|profiles|connect|disconnect|retry|provision|identity_state> [args]");
+            eprintln!("usage: usque-ctl <status|capabilities|profiles|connect|disconnect|retry|register|license|zerotrust|import|identity_state> [args]");
             return ExitCode::FAILURE;
         }
     };
@@ -160,28 +161,70 @@ async fn main() -> ExitCode {
                 background: false,
             })
         }
-        // Import an upstream (Go) usque config.json into the file-backed vault.
-        // The IMPORT_SECRET path contacts no registration endpoint.
-        "provision" => {
-            let secret_path = args
-                .next()
-                .unwrap_or_else(|| "/etc/usque/config.json".to_owned());
+        // Engine-native identity provisioning, matching the desktop GUI's
+        // "Set up WARP account" / license key / Zero Trust flows. No upstream
+        // config.json is read: the identity comes from the engine only.
+        "register" | "license" | "zerotrust" => {
+            let (method, license_key, zero_trust) = match command.as_str() {
+                "license" => {
+                    let key = match args.next() {
+                        Some(key) if !key.is_empty() => key.into_bytes(),
+                        _ => return fail("missing license key"),
+                    };
+                    (3, key, None) // IDENTITY_PROVISIONING_METHOD_REGISTER_WITH_LICENSE
+                }
+                "zerotrust" => {
+                    let team = match args.next() {
+                        Some(team) if !team.is_empty() => team,
+                        _ => return fail("missing organization team name"),
+                    };
+                    (
+                        4, // IDENTITY_PROVISIONING_METHOD_REGISTER_ZERO_TRUST
+                        Vec::new(),
+                        Some(ZeroTrustEnrollment {
+                            team_name: team,
+                            callback_uri: Vec::new(),
+                        }),
+                    )
+                }
+                _ => (1, Vec::new(), None), // IDENTITY_PROVISIONING_METHOD_REGISTER
+            };
+            let id = match active_profile_id(&config) {
+                Ok(id) => id,
+                Err(error) => return fail(error),
+            };
+            control_request::Payload::ProvisionIdentity(ProvisionIdentityRequest {
+                profile_id: id,
+                warp_secret: Vec::new(),
+                terms_accepted: true,
+                locale: "zh_CN".to_owned(),
+                device_name: "CR6608".to_owned(),
+                license_key,
+                method,
+                zero_trust,
+                use_p384: false,
+            })
+        }
+        // Optional: import a WARP credential file carried by the caller.
+        // The path is always explicit; no platform-specific default exists.
+        "import" => {
+            let secret_path = match args.next() {
+                Some(path) => path,
+                None => return fail("missing credential file path"),
+            };
             let warp_secret = match std::fs::read(&secret_path) {
                 Ok(bytes) => bytes,
                 Err(error) => return fail(format!("cannot read {secret_path}: {error}")),
             };
-            let id = match args.next() {
-                Some(id) => id,
-                None => match active_profile_id(&config) {
-                    Ok(id) => id,
-                    Err(error) => return fail(error),
-                },
+            let id = match active_profile_id(&config) {
+                Ok(id) => id,
+                Err(error) => return fail(error),
             };
             control_request::Payload::ProvisionIdentity(ProvisionIdentityRequest {
                 profile_id: id,
                 warp_secret,
                 terms_accepted: true,
-                locale: "en_US".to_owned(),
+                locale: "zh_CN".to_owned(),
                 device_name: "CR6608".to_owned(),
                 license_key: Vec::new(),
                 method: 2, // IDENTITY_PROVISIONING_METHOD_IMPORT_SECRET
