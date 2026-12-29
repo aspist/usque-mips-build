@@ -313,6 +313,7 @@ jobs:
               'engine_sha256': sha,
           }
           out = root / 'etc/usque-engine/install.json'
+          out.parent.mkdir(parents=True, exist_ok=True)
           out.write_text(json.dumps(record, indent=2) + '\n')
           print('install.json engine_sha256:', sha)
           PY
