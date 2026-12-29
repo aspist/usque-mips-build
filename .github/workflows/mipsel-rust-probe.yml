@@ -87,8 +87,14 @@ jobs:
           echo "AR_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
           echo "TARGET_CFLAGS=-pipe -mno-branch-likely -mips32r2 -mtune=24kc -msoft-float" >> "$GITHUB_ENV"
-          echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=$SYSROOT -I$SYSROOT/usr/include" >> "$GITHUB_ENV"
-          echo "BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl=--sysroot=$SYSROOT -I$SYSROOT/usr/include" >> "$GITHUB_ENV"
+          MUSL_INC=$(dirname "$(find "$SDK" -type f -path '*/include/sys/types.h' | head -1)")
+          TOOLCHAIN_SYSROOT=$(dirname "$MUSL_INC")
+          echo "musl include: $MUSL_INC"
+          echo "clang sysroot: $TOOLCHAIN_SYSROOT"
+          test -f "$MUSL_INC/sys/types.h"
+          BINDGEN_ARGS="--sysroot=$TOOLCHAIN_SYSROOT -I$MUSL_INC -I$SYSROOT/usr/include"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=$BINDGEN_ARGS" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl=$BINDGEN_ARGS" >> "$GITHUB_ENV"
           printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR mipsel)\nset(CMAKE_C_COMPILER %s/mipsel-openwrt-linux-musl-gcc)\nset(CMAKE_CXX_COMPILER %s/mipsel-openwrt-linux-musl-g++)\nset(CMAKE_AR %s/mipsel-openwrt-linux-musl-ar)\n' "$TC" "$TC" "$TC" > "$RUNNER_TEMP/mipsel-toolchain.cmake"
           echo "CMAKE_TOOLCHAIN_FILE=$RUNNER_TEMP/mipsel-toolchain.cmake" >> "$GITHUB_ENV"
           cat "$RUNNER_TEMP/mipsel-toolchain.cmake"
@@ -116,30 +122,27 @@ jobs:
           import pathlib, re
           root = pathlib.Path('.')
           touched = set()
-          def fix_group(m):
-              items = [x.strip() for x in m.group(1).split(',') if x.strip()]
+          def strip_atomic_group(m, big_used):
+              items = [x.strip() for x in m.group(2).split(',') if x.strip()]
               big = [x for x in items if x in ('AtomicU64', 'AtomicI64')]
-              rest = [x for x in items if x not in ('AtomicU64', 'AtomicI64')]
-              out = []
-              if big: out.append('use portable_atomic::{%s};' % ', '.join(big))
-              if rest: out.append('use std::sync::atomic::{%s};' % ', '.join(rest))
-              return '\n'.join(out)
-          def fix_nested(m):
-              items = [x.strip() for x in m.group(1).split(',') if x.strip()]
-              big = [x for x in items if x.startswith('atomic::AtomicU64') or x.startswith('atomic::AtomicI64')]
               rest = [x for x in items if x not in big]
-              out = []
-              if big: out.append('use portable_atomic::{%s};' % ', '.join(x.split('::')[-1] for x in big))
-              if rest: out.append('use std::sync::{%s};' % ', '.join(rest))
-              return '\n'.join(out)
+              big_used.extend(big)
+              if not big:
+                  return m.group(0)
+              return m.group(1) + ', '.join(rest) + '}' if rest else ''
           for p in root.glob('crates/*/src/**/*.rs'):
               t = p.read_text()
               if 'AtomicU64' not in t and 'AtomicI64' not in t:
                   continue
               t = t.replace('std::sync::atomic::AtomicU64', 'portable_atomic::AtomicU64')
               t = t.replace('std::sync::atomic::AtomicI64', 'portable_atomic::AtomicI64')
-              t = re.sub(r'use std::sync::atomic::\{([^}]*)\};', fix_group, t)
-              t = re.sub(r'use std::sync::\{([^}]*)\};', fix_nested, t)
+              big_used = []
+              t = re.sub(r'(atomic::\{)([^}]*)\}', lambda m: strip_atomic_group(m, big_used), t)
+              t = re.sub(r'(?<![A-Za-z0-9_])atomic::AtomicU64', 'portable_atomic::AtomicU64', t)
+              t = re.sub(r'(?<![A-Za-z0-9_])atomic::AtomicI64', 'portable_atomic::AtomicI64', t)
+              if big_used:
+                  names = ', '.join(sorted(set(big_used)))
+                  t = t.rstrip() + '\n\nuse portable_atomic::{%s};\n' % names
               p.write_text(t)
               touched.add(root / 'crates' / p.relative_to(root).parts[1] / 'Cargo.toml')
           for m in sorted(touched):
@@ -153,6 +156,22 @@ jobs:
               t = t.replace('[workspace.dependencies]\n', '[workspace.dependencies]\nportable-atomic = { version = "1", features = ["fallback"] }\n', 1)
               ws.write_text(t)
           print('patched manifests:', [str(x) for x in sorted(touched)])
+          uf = root / 'crates/usque-ipc/src/unix_fd.rs'
+          t = uf.read_text()
+          fixes = [
+              ('message.msg_controllen = mem::size_of_val(&control);', 'message.msg_controllen = mem::size_of_val(&control) as _;'),
+              ('.saturating_sub(libc::CMSG_LEN(0) as usize);', '.saturating_sub(libc::CMSG_LEN(0) as _);'),
+              ('data_length.is_multiple_of(mem::size_of::<RawFd>())', 'data_length.is_multiple_of(mem::size_of::<RawFd>() as _)'),
+              ('for offset in 0..(data_length / mem::size_of::<RawFd>())', 'for offset in 0..(data_length / mem::size_of::<RawFd>() as u32)'),
+              ('.add(offset),', '.add(offset as usize),'),
+              ('if data_length == mem::size_of::<libc::ucred>() =>', 'if data_length == mem::size_of::<libc::ucred>() as _ =>'),
+              ('message.msg_controllen = libc::CMSG_SPACE(mem::size_of::<RawFd>() as _) as usize;', 'message.msg_controllen = libc::CMSG_SPACE(mem::size_of::<RawFd>() as _) as _;'),
+              ('(*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as _) as usize;', '(*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as _) as _;'),
+          ]
+          for old, new in fixes:
+              t = t.replace(old, new)
+          uf.write_text(t)
+          print('patched unix_fd.rs')
           PY
           git diff --stat | tail -20
 
