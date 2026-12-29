@@ -12,11 +12,13 @@ INITD="/etc/init.d/usque-engine"
 
 prepare_private_dir() {
     # usque-platform::linux_paths::prepare_config_file requires an absolute,
-    # root-owned 0700 parent and a 0600 regular config file.
+    # root-owned 0700 parent and a 0600 regular config file. Do NOT create an
+    # empty config.json: ConfigStore only generates AppConfig::default() when
+    # the file is absent; an existing zero-byte file fails JSON parsing.
     mkdir -p "$ENGINE_DIR"
     chmod 700 "$ENGINE_DIR"
-    [ -f "$ENGINE_DIR/config.json" ] || : > "$ENGINE_DIR/config.json"
-    chmod 600 "$ENGINE_DIR/config.json"
+    [ -f "$ENGINE_DIR/config.json" ] && chmod 600 "$ENGINE_DIR/config.json"
+    return 0
 }
 
 start_service() {
@@ -27,13 +29,13 @@ start_service() {
     config_get config_file main config_file "$ENGINE_DIR/config.json"
     config_get socket main socket "$ENGINE_DIR/engine.sock"
 
-    # LinuxIpcServer::bind() requires a root-owned 0700 socket parent. Older
-    # conffiles may still point at /var/run (0755), which apk will preserve on
-    # upgrade, so fall back instead of failing to start.
+    # LinuxIpcServer::bind() requires a root-owned 0700 socket parent; only
+    # $ENGINE_DIR is prepared that way. Older conffiles may still point at
+    # /var/run (0755), which apk preserves on upgrade, so fall back instead of
+    # failing to start. Path comparison avoids ls/awk quirks under procd.
     SOCKET_DIR=$(dirname "$socket")
-    SOCKET_MODE=$(ls -ld "$SOCKET_DIR" 2>/dev/null | awk '{print $1}')
-    if [ "$SOCKET_MODE" != "drwx------" ]; then
-        logger -t usque-engine "警告: $SOCKET_DIR 权限 $SOCKET_MODE, IPC 需要 0700, 回退到 $ENGINE_DIR/engine.sock"
+    if [ "$SOCKET_DIR" != "$ENGINE_DIR" ]; then
+        logger -t usque-engine "警告: $SOCKET_DIR 不是 IPC 私有目录, 回退到 $ENGINE_DIR/engine.sock"
         socket="$ENGINE_DIR/engine.sock"
     fi
 
