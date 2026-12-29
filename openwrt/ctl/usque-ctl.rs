@@ -18,8 +18,8 @@ use usque_ipc::{
     decode_frame, encode_frame,
     v1::{
         ConnectRequest, ControlRequest, ControlResponse, DisconnectRequest,
-        GetCapabilitiesRequest, GetStatusRequest, ListProfilesRequest, RetryRequest,
-        control_request,
+        GetCapabilitiesRequest, GetInitialIdentityStateRequest, GetStatusRequest,
+        ListProfilesRequest, ProvisionIdentityRequest, RetryRequest, control_request,
     },
 };
 
@@ -128,7 +128,7 @@ async fn main() -> ExitCode {
     let command = match args.next() {
         Some(command) => command,
         None => {
-            eprintln!("usage: usque-ctl <status|capabilities|profiles|connect|disconnect|retry> [profile-id]");
+            eprintln!("usage: usque-ctl <status|capabilities|profiles|connect|disconnect|retry|provision|identity_state> [args]");
             return ExitCode::FAILURE;
         }
     };
@@ -158,6 +158,48 @@ async fn main() -> ExitCode {
                 profile_id: id,
                 continuous: false,
                 background: false,
+            })
+        }
+        // Import an upstream (Go) usque config.json into the file-backed vault.
+        // The IMPORT_SECRET path contacts no registration endpoint.
+        "provision" => {
+            let secret_path = args
+                .next()
+                .unwrap_or_else(|| "/etc/usque/config.json".to_owned());
+            let warp_secret = match std::fs::read(&secret_path) {
+                Ok(bytes) => bytes,
+                Err(error) => return fail(format!("cannot read {secret_path}: {error}")),
+            };
+            let id = match args.next() {
+                Some(id) => id,
+                None => match active_profile_id(&config) {
+                    Ok(id) => id,
+                    Err(error) => return fail(error),
+                },
+            };
+            control_request::Payload::ProvisionIdentity(ProvisionIdentityRequest {
+                profile_id: id,
+                warp_secret,
+                terms_accepted: true,
+                locale: "en_US".to_owned(),
+                device_name: "CR6608".to_owned(),
+                license_key: Vec::new(),
+                method: 2, // IDENTITY_PROVISIONING_METHOD_IMPORT_SECRET
+                zero_trust: None,
+                use_p384: false,
+            })
+        }
+        "identity_state" => {
+            let id = match args.next() {
+                Some(id) => id,
+                None => match active_profile_id(&config) {
+                    Ok(id) => id,
+                    Err(error) => return fail(error),
+                },
+            };
+            control_request::Payload::GetInitialIdentityState(GetInitialIdentityStateRequest {
+                profile_id: id,
+                allow_keychain_interaction: false,
             })
         }
         other => return fail(format!("unknown command: {other}")),
