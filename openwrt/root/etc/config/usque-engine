@@ -1,0 +1,4 @@
+config usque-engine 'main'
+    option enabled '0'
+    option config_file '/etc/usque-engine/config.json'
+    option socket '/etc/usque-engine/engine.sock'
