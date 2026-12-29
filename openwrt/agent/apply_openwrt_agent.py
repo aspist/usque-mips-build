@@ -272,6 +272,27 @@ sub(
             super::dns::DnsReceipt::Resolved => (|| {""",
 )
 sub(
+    "crates/usque-agent/src/linux/backend.rs",
+    """    match backend {
+        super::dns::DnsReceipt::Resolved => {
+            (|| -> io::Result<()> {""",
+    """    match backend {
+        super::dns::DnsReceipt::OpenWrt { .. } => unreachable!("OpenWrt handled above"),
+        super::dns::DnsReceipt::Resolved => {
+            (|| -> io::Result<()> {""",
+)
+# MIPS32 musl defines libc::Ioctl as i32 (c_ulong on x86_64/aarch64).
+sub(
+    "crates/usque-agent/src/linux/network.rs",
+    "0x8004_54d2 as libc::c_ulong,",
+    "0x8004_54d2_u32 as libc::Ioctl,",
+)
+sub(
+    "crates/usque-agent/src/linux/network.rs",
+    "0x4004_54ca as libc::c_ulong,",
+    "0x4004_54ca_u32 as libc::Ioctl,",
+)
+sub(
     "crates/usque-agent/src/linux/coordinator.rs",
     """                        super::dns::DnsReceipt::NetworkManager { .. } => {
                             usque_ipc::agent_v1::LinuxDnsBackend::NetworkManager
@@ -415,6 +436,14 @@ fn required_index(resources: &Resources) -> io::Result<u32> {""",
 # ---------------------------------------------------------------------------
 # 7. Agent server: lock path and root-only socket permissions.
 # ---------------------------------------------------------------------------
+# The shared 32-bit atomic pass rewrites `std::sync::{OnceLock, atomic::AtomicU64}`
+# into an invalid nested path; repair it to a proper top-level import.
+sub(
+    "crates/usque-agent/src/linux/server.rs",
+    """    use std::sync::{OnceLock, portable_atomic::AtomicU64};""",
+    """    use std::sync::OnceLock;
+    use portable_atomic::AtomicU64;""",
+)
 sub(
     "crates/usque-agent/src/linux/server.rs",
     'let path = Path::new("/run/usque/agent.lock");',
