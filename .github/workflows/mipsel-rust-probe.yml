@@ -184,6 +184,15 @@ jobs:
               open(p, 'w').write(t)
               n += 1
           print('patched boring crate files:', n)
+          ub = root / 'crates/usque-transport/src/udp_io/unix_batch.rs'
+          lines = ub.read_text().splitlines(True)
+          for i, l in enumerate(lines):
+              if 'libc::MSG_DONTWAIT | libc::MSG_TRUNC,' in l:
+                  lines[i] = l.replace('libc::MSG_DONTWAIT | libc::MSG_TRUNC,', '(libc::MSG_DONTWAIT | libc::MSG_TRUNC) as _,')
+              elif 'libc::MSG_DONTWAIT,' in l:
+                  lines[i] = l.replace('libc::MSG_DONTWAIT,', 'libc::MSG_DONTWAIT as _,')
+          ub.write_text(''.join(lines))
+          print('patched unix_batch.rs flags')
           PY
           git diff --stat | tail -20
 
