@@ -195,6 +195,7 @@ jobs:
           set -euo pipefail
           mkdir -p crates/usque-engine/src/bin
           cp port-assets/openwrt/ctl/usque-ctl.rs crates/usque-engine/src/bin/usque-ctl.rs
+          cp port-assets/openwrt/ctl/openwrt_vault.rs crates/usque-engine/src/openwrt_vault.rs
           python3 - <<'PY'
           import pathlib
           p = pathlib.Path('crates/usque-engine/Cargo.toml')
@@ -202,7 +203,19 @@ jobs:
           if 'name = "usque-ctl"' not in t:
               t += '\n[[bin]]\nname = "usque-ctl"\npath = "src/bin/usque-ctl.rs"\n'
               p.write_text(t)
-          print('usque-ctl bin target registered')
+          # OpenWrt has no D-Bus Secret Service / libsecret-1; replace the
+          # desktop Linux vault with a 0700-directory file vault so identity
+          # import and connect can work on the router.
+          lib = pathlib.Path('crates/usque-engine/src/lib.rs')
+          t = lib.read_text()
+          anchor = 'Arc::new(usque_platform::LinuxSecretServiceVault)'
+          assert anchor in t, 'platform_vault anchor not found'
+          t = t.replace(anchor,
+              'Arc::new(crate::openwrt_vault::OpenWrtFileVault::new("/etc/usque-engine/vault"))', 1)
+          if 'mod openwrt_vault;' not in t:
+              t += '\n\nmod openwrt_vault;\n'
+          lib.write_text(t)
+          print('usque-ctl bin target + OpenWrt vault registered')
           PY
 
       - name: release 构建 usque-engine
