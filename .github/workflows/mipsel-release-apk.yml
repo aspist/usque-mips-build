@@ -204,6 +204,8 @@ jobs:
           W="$RUNNER_TEMP/pkg"
           R="$W/root"
           rm -rf "$W"; mkdir -p "$R/usr/bin" "$R/etc/init.d" "$R/etc/config" "$R/lib/apk/packages"
+          # 设备上已有 Go 版 usque，占用了 /etc/init.d/usque 与 /etc/config/usque；
+          # Rust engine 包一律使用 usque-engine 前缀，避免覆盖或混淆
           cp "$RUNNER_TEMP/artifact/usque-engine" "$R/usr/bin/usque-engine"
           chmod 755 "$R/usr/bin/usque-engine"
           cat > "$R/etc/init.d/usque-engine" <<'EOS'
@@ -213,7 +215,7 @@ jobs:
           STOP=10
 
           start_service() {
-              config_load usque
+              config_load usque-engine
               local enabled config_file socket
               config_get_bool enabled main enabled 0
               [ "$enabled" -eq 1 ] || return 0
@@ -228,14 +230,14 @@ jobs:
           }
           EOS
           chmod 755 "$R/etc/init.d/usque-engine"
-          cat > "$R/etc/config/usque" <<'EOS'
-          config usque 'main'
+          cat > "$R/etc/config/usque-engine" <<'EOS'
+          config usque-engine 'main'
               option enabled '0'
-              option config_file '/etc/usque/config.json'
+              option config_file '/etc/usque-engine/config.json'
               option socket '/var/run/usque-engine.sock'
           EOS
-          echo "/etc/config/usque" > "$R/lib/apk/packages/usque-engine.conffiles"
-          printf '/etc/config/usque %s\n' "$(sha256sum "$R/etc/config/usque" | cut -d' ' -f1)" > "$R/lib/apk/packages/usque-engine.conffiles_static"
+          echo "/etc/config/usque-engine" > "$R/lib/apk/packages/usque-engine.conffiles"
+          printf '/etc/config/usque-engine %s\n' "$(sha256sum "$R/etc/config/usque-engine" | cut -d' ' -f1)" > "$R/lib/apk/packages/usque-engine.conffiles_static"
           cat > "$W/mkpkg.sh" <<'EOS'
           #!/bin/sh
           set -eu
