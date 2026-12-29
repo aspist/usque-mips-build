@@ -12,6 +12,8 @@
 #   connect [profile-id]    发起 MASQUE 连接 (默认用 config.json 的 active_profile_id)
 #   disconnect | retry      断开 / 重连
 #   capabilities | profiles 引擎能力 / 配置档列表
+#   provision [file]        从 Go 版 config.json 导入 WARP 身份 (默认 /etc/usque/config.json)
+#   identity_state          初始身份状态
 #   log                     最近日志
 #   config                 当前 UCI 配置
 
@@ -66,6 +68,8 @@ cmd_disconnect() { run_ctl disconnect; }
 cmd_retry()     { run_ctl retry; }
 cmd_capabilities() { run_ctl capabilities; }
 cmd_profiles()  { run_ctl profiles; }
+cmd_provision() { shift; run_ctl provision "$@"; }
+cmd_identity_state() { shift; run_ctl identity_state "$@"; }
 
 cmd_log() {
     local v
@@ -96,6 +100,8 @@ case "$1" in
     retry)         cmd_retry ;;
     capabilities)  cmd_capabilities ;;
     profiles)      cmd_profiles ;;
+    provision)     cmd_provision "$@" ;;
+    identity_state) cmd_identity_state "$@" ;;
     log)           cmd_log ;;
     config)        cmd_config ;;
     *) echo '{"ok":false,"error":"未知子命令"}' ;;
