@@ -173,6 +173,17 @@ jobs:
               t = t.replace(old, new)
           uf.write_text(t)
           print('patched unix_fd.rs')
+          import glob
+          n = 0
+          for p in glob.glob('/home/runner/.cargo/registry/src/*/boring-4.22.0/src/asn1.rs'):
+              t = open(p).read().replace('ASN1_TIME_set(ptr::null_mut(), time)', 'ASN1_TIME_set(ptr::null_mut(), time.into())')
+              open(p, 'w').write(t)
+              n += 1
+          for p in glob.glob('/home/runner/.cargo/registry/src/*/boring-4.22.0/src/x509/verify.rs'):
+              t = open(p).read().replace('X509_VERIFY_PARAM_set_time(self.as_ptr(), time)', 'X509_VERIFY_PARAM_set_time(self.as_ptr(), time.into())')
+              open(p, 'w').write(t)
+              n += 1
+          print('patched boring crate files:', n)
           PY
           git diff --stat | tail -20
 
