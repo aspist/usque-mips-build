@@ -190,6 +190,11 @@ jobs:
           print('patches applied')
           PY
 
+      - name: 应用 OpenWrt Agent 补丁（仅 runner 内）
+        run: |
+          set -euo pipefail
+          python3 port-assets/openwrt/agent/apply_openwrt_agent.py . port-assets/openwrt/agent
+
       - name: 注入 usque-ctl 控制客户端
         run: |
           set -euo pipefail
@@ -230,6 +235,12 @@ jobs:
           $CARGO build --release -Z build-std=std,panic_abort --target "$TARGET" \
             -p usque-engine --bin usque-ctl 2>&1 | tee "$RUNNER_TEMP/ctl-build.log"
 
+      - name: release 构建 usque-agent (OpenWrt 后端)
+        run: |
+          set -euo pipefail
+          $CARGO build --release -Z build-std=std,panic_abort --target "$TARGET" \
+            -p usque-agent --bin usque-agent 2>&1 | tee "$RUNNER_TEMP/agent-build.log"
+
       - name: strip 并检查产物
         run: |
           set -euo pipefail
@@ -239,15 +250,20 @@ jobs:
           "$TC/mipsel-openwrt-linux-musl-strip" "$BIN"
           CTL="target/$TARGET/release/usque-ctl"
           "$TC/mipsel-openwrt-linux-musl-strip" "$CTL"
+          AGENT="target/$TARGET/release/usque-agent"
+          "$TC/mipsel-openwrt-linux-musl-strip" "$AGENT"
           mkdir -p "$RUNNER_TEMP/artifact"
           cp "$BIN" "$RUNNER_TEMP/artifact/usque-engine"
           cp "$CTL" "$RUNNER_TEMP/artifact/usque-ctl"
-          file "$BIN" "$CTL"
-          ls -lh "$BIN" "$CTL"
+          cp "$AGENT" "$RUNNER_TEMP/artifact/usque-agent"
+          file "$BIN" "$CTL" "$AGENT"
+          ls -lh "$BIN" "$CTL" "$AGENT"
           readelf -h "$BIN" | grep -E 'Class|Machine|Type'
           readelf -l "$BIN" | grep -A1 'INTERP'
           echo "== dynamic deps =="
           readelf -d "$BIN" | grep NEEDED || true
+          echo "== agent deps =="
+          readelf -d "$AGENT" | grep NEEDED || true
           sha256sum "$BIN"
 
       - name: 探测 apk mkpkg 工具
@@ -277,8 +293,30 @@ jobs:
           cp -a port-assets/openwrt/root/. "$R/"
           cp "$RUNNER_TEMP/artifact/usque-engine" "$R/usr/bin/usque-engine"
           cp "$RUNNER_TEMP/artifact/usque-ctl" "$R/usr/bin/usque-ctl"
-          chmod 755 "$R/usr/bin/usque-engine" "$R/usr/bin/usque-ctl" \
-                    "$R/usr/bin/usque-engine-luci-ctl.sh" "$R/etc/init.d/usque-engine"
+          cp "$RUNNER_TEMP/artifact/usque-agent" "$R/usr/bin/usque-agent"
+          chmod 755 "$R/usr/bin/usque-engine" "$R/usr/bin/usque-ctl" "$R/usr/bin/usque-agent" \
+                    "$R/usr/bin/usque-engine-luci-ctl.sh" \
+                    "$R/etc/init.d/usque-engine" "$R/etc/init.d/usque-agent"
+          # CallerPolicy::load() verifies this exact digest against /usr/bin/usque-engine
+          # before accepting any Agent IPC from the Engine.
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          root = pathlib.Path('$R')
+          engine = root / 'usr/bin/usque-engine'
+          sha = hashlib.sha256(engine.read_bytes()).hexdigest()
+          record = {
+              'schema_version': 1,
+              'version': '0.4.1',
+              'protocol_version': 3,
+              'format': 'apk',
+              'architecture': 'mips',
+              'engine_sha256': sha,
+          }
+          out = root / 'etc/usque-engine/install.json'
+          out.write_text(json.dumps(record, indent=2) + '\n')
+          print('install.json engine_sha256:', sha)
+          PY
+          chmod 644 "$R/etc/usque-engine/install.json"
           echo "/etc/config/usque-engine" > "$R/lib/apk/packages/usque-engine.conffiles"
           printf '/etc/config/usque-engine %s\n' "$(sha256sum "$R/etc/config/usque-engine" | cut -d' ' -f1)" > "$R/lib/apk/packages/usque-engine.conffiles_static"
           cat > "$W/mkpkg.sh" <<'EOS'
@@ -288,15 +326,15 @@ jobs:
           chown -R 0:0 root 2>/dev/null || true
           "${APK_BIN:-/sbin/apk}" mkpkg \
             --info "name:usque-engine" \
-            --info "version:0.1.0-r4" \
+            --info "version:0.1.0-r5" \
             --info "arch:mipsel_24kc" \
-            --info "description:usque-app engine with usque-app-styled LuCI control (mipsel_24kc port)" \
+            --info "description:usque-app engine + OpenWrt agent + usque-app-styled LuCI control (mipsel_24kc port)" \
             --info "origin:usque-engine" \
             --info "url:https://github.com/GeorgeXie2333/usque-app" \
             --info "maintainer:aspist" \
-            --info "depends:libstdcpp6 libgcc1" \
+            --info "depends:libstdcpp6 libgcc1 nftables-json kmod-tun" \
             --files root \
-            --output usque-engine_0.1.0-r4_mipsel_24kc.apk
+            --output usque-engine_0.1.0-r5_mipsel_24kc.apk
           EOS
           chmod 755 "$W/mkpkg.sh"
           find "$R" -type f -printf '%m %p %s bytes\n' | sort
@@ -305,7 +343,7 @@ jobs:
         run: |
           set -euo pipefail
           W="$RUNNER_TEMP/pkg"
-          OUT="$W/usque-engine_0.1.0-r4_mipsel_24kc.apk"
+          OUT="$W/usque-engine_0.1.0-r5_mipsel_24kc.apk"
           if [ "${{ steps.apktool.outputs.tool }}" = "sdk" ]; then
             APK_BIN="$APK" sh "$W/mkpkg.sh"
           else
@@ -336,6 +374,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mipsel-release-build-log
-          path: ${{ runner.temp }}/build.log
+          path: |
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/ctl-build.log
+            ${{ runner.temp }}/agent-build.log
           if-no-files-found: ignore
           retention-days: 14
