@@ -1,0 +1,201 @@
+name: 构建 usque-engine mipsel release 产物
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTC_BOOTSTRAP: "1"
+  RUST_TOOLCHAIN: 1.97.1
+  OPENWRT_RELEASE: 25.12.7
+  TARGET: mipsel-unknown-linux-musl
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  build:
+    name: release 交叉编译并 strip
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: 检出 usque-app 源码
+        uses: actions/checkout@v4
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: 229ba9f7a3028d03c20029c1b717eb1f65a942d0
+          persist-credentials: false
+
+      - name: 安装 Rust 工具链与 rust-src
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          if cargo -Z help >/dev/null 2>&1; then
+            echo "CARGO=cargo" >> "$GITHUB_ENV"
+          else
+            rustup toolchain install nightly --profile minimal --component rust-src
+            echo "CARGO=cargo +nightly" >> "$GITHUB_ENV"
+          fi
+
+      - name: 安装 host 构建工具
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang pkg-config zstd
+
+      - name: 下载 OpenWrt 25.12.7 SDK
+        run: |
+          set -euo pipefail
+          SDK="openwrt-sdk-${OPENWRT_RELEASE}-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -fsSLO "https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}/targets/ramips/mt7621/$SDK"
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar --zstd -xf "$SDK" -C "$RUNNER_TEMP/sdk" --strip-components=1
+          find "$RUNNER_TEMP/sdk/staging_dir" -maxdepth 5 -name 'mipsel-openwrt-linux-musl-gcc' -print
+
+      - name: 配置交叉环境
+        run: |
+          set -euo pipefail
+          SDK="$RUNNER_TEMP/sdk"
+          SYSROOT="$SDK/staging_dir/target-mipsel_24kc_musl"
+          TC=$(dirname "$(find "$SDK/staging_dir" -name 'mipsel-openwrt-linux-musl-gcc' | head -1)")
+          echo "toolchain bin: $TC"
+          test -x "$TC/mipsel-openwrt-linux-musl-g++"
+          echo "PATH=$TC:$PATH" >> "$GITHUB_ENV"
+          echo "STAGING_DIR=$SYSROOT" >> "$GITHUB_ENV"
+          echo "CC=$TC/mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "CXX=$TC/mipsel-openwrt-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "AR=$TC/mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
+          echo "TARGET_CC=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "TARGET_CXX=mipsel-openwrt-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "CC_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "CXX_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "AR_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "TARGET_CFLAGS=-pipe -mno-branch-likely -mips32r2 -mtune=24kc -msoft-float" >> "$GITHUB_ENV"
+          TYPES=$(find "$SDK" -type f -path '*/include/sys/types.h' | head -1)
+          MUSL_INC=$(dirname "$(dirname "$TYPES")")
+          TOOLCHAIN_SYSROOT=$(dirname "$MUSL_INC")
+          echo "musl include: $MUSL_INC"
+          test -f "$MUSL_INC/sys/types.h"
+          BINDGEN_ARGS="--sysroot=$TOOLCHAIN_SYSROOT -I$MUSL_INC -I$SYSROOT/usr/include"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=$BINDGEN_ARGS" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl=$BINDGEN_ARGS" >> "$GITHUB_ENV"
+          printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR mipsel)\nset(CMAKE_C_COMPILER %s/mipsel-openwrt-linux-musl-gcc)\nset(CMAKE_CXX_COMPILER %s/mipsel-openwrt-linux-musl-g++)\nset(CMAKE_AR %s/mipsel-openwrt-linux-musl-ar)\n' "$TC" "$TC" "$TC" > "$RUNNER_TEMP/mipsel-toolchain.cmake"
+          echo "CMAKE_TOOLCHAIN_FILE=$RUNNER_TEMP/mipsel-toolchain.cmake" >> "$GITHUB_ENV"
+
+      - name: 应用 32 位适配补丁（仅 runner 内）
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, glob
+          root = pathlib.Path('.')
+          touched = set()
+          def strip_atomic_group(m, big_used):
+              items = [x.strip() for x in m.group(2).split(',') if x.strip()]
+              big = [x for x in items if x in ('AtomicU64', 'AtomicI64')]
+              rest = [x for x in items if x not in big]
+              big_used.extend(big)
+              if not big:
+                  return m.group(0)
+              return m.group(1) + ', '.join(rest) + '}' if rest else ''
+          for p in root.glob('crates/*/src/**/*.rs'):
+              t = p.read_text()
+              if 'AtomicU64' not in t and 'AtomicI64' not in t:
+                  continue
+              t = t.replace('std::sync::atomic::AtomicU64', 'portable_atomic::AtomicU64')
+              t = t.replace('std::sync::atomic::AtomicI64', 'portable_atomic::AtomicI64')
+              big_used = []
+              t = re.sub(r'(atomic::\{)([^}]*)\}', lambda m: strip_atomic_group(m, big_used), t)
+              t = re.sub(r'(?<![A-Za-z0-9_])atomic::AtomicU64', 'portable_atomic::AtomicU64', t)
+              t = re.sub(r'(?<![A-Za-z0-9_])atomic::AtomicI64', 'portable_atomic::AtomicI64', t)
+              if big_used:
+                  names = ', '.join(sorted(set(big_used)))
+                  t = t.rstrip() + '\n\nuse portable_atomic::{%s};\n' % names
+              p.write_text(t)
+              touched.add(root / 'crates' / p.relative_to(root).parts[1] / 'Cargo.toml')
+          for m in sorted(touched):
+              t = m.read_text()
+              if 'portable-atomic' not in t:
+                  t = t.replace('[dependencies]\n', '[dependencies]\nportable-atomic.workspace = true\n', 1)
+                  m.write_text(t)
+          ws = root / 'Cargo.toml'
+          t = ws.read_text()
+          if 'portable-atomic = ' not in t:
+              t = t.replace('[workspace.dependencies]\n', '[workspace.dependencies]\nportable-atomic = { version = "1", features = ["fallback"] }\n', 1)
+          t += '\n[profile.release]\nopt-level = "s"\nlto = "thin"\ncodegen-units = 1\npanic = "abort"\nstrip = "symbols"\n'
+          ws.write_text(t)
+          uf = root / 'crates/usque-ipc/src/unix_fd.rs'
+          t = uf.read_text()
+          fixes = [
+              ('message.msg_controllen = mem::size_of_val(&control);', 'message.msg_controllen = mem::size_of_val(&control) as _;'),
+              ('.saturating_sub(libc::CMSG_LEN(0) as usize);', '.saturating_sub(libc::CMSG_LEN(0) as _);'),
+              ('data_length.is_multiple_of(mem::size_of::<RawFd>())', 'data_length.is_multiple_of(mem::size_of::<RawFd>() as _)'),
+              ('for offset in 0..(data_length / mem::size_of::<RawFd>())', 'for offset in 0..(data_length / mem::size_of::<RawFd>() as u32)'),
+              ('.add(offset),', '.add(offset as usize),'),
+              ('if data_length == mem::size_of::<libc::ucred>() =>', 'if data_length == mem::size_of::<libc::ucred>() as _ =>'),
+              ('message.msg_controllen = libc::CMSG_SPACE(mem::size_of::<RawFd>() as _) as usize;', 'message.msg_controllen = libc::CMSG_SPACE(mem::size_of::<RawFd>() as _) as _;'),
+              ('(*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as _) as usize;', '(*header).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as _) as _;'),
+          ]
+          for old, new in fixes:
+              t = t.replace(old, new)
+          uf.write_text(t)
+          for p in glob.glob('/home/runner/.cargo/registry/src/*/boring-4.22.0/src/asn1.rs'):
+              t = open(p).read().replace('ASN1_TIME_set(ptr::null_mut(), time)', 'ASN1_TIME_set(ptr::null_mut(), time.into())')
+              open(p, 'w').write(t)
+          for p in glob.glob('/home/runner/.cargo/registry/src/*/boring-4.22.0/src/x509/verify.rs'):
+              t = open(p).read().replace('X509_VERIFY_PARAM_set_time(self.as_ptr(), time)', 'X509_VERIFY_PARAM_set_time(self.as_ptr(), time.into())')
+              open(p, 'w').write(t)
+          ub = root / 'crates/usque-transport/src/udp_io/unix_batch.rs'
+          lines = ub.read_text().splitlines(True)
+          for i, l in enumerate(lines):
+              if 'libc::MSG_DONTWAIT | libc::MSG_TRUNC,' in l:
+                  lines[i] = l.replace('libc::MSG_DONTWAIT | libc::MSG_TRUNC,', '(libc::MSG_DONTWAIT | libc::MSG_TRUNC) as _,')
+              elif 'libc::MSG_DONTWAIT,' in l:
+                  lines[i] = l.replace('libc::MSG_DONTWAIT,', 'libc::MSG_DONTWAIT as _,')
+          ub.write_text(''.join(lines))
+          print('patches applied')
+          PY
+
+      - name: release 构建 usque-engine
+        run: |
+          set -euo pipefail
+          $CARGO build --release -Z build-std=std,panic_abort --target "$TARGET" \
+            -p usque-engine --bin usque-engine 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: strip 并检查产物
+        run: |
+          set -euo pipefail
+          BIN="target/$TARGET/release/usque-engine"
+          TC=$(dirname "$(find "$RUNNER_TEMP/sdk/staging_dir" -name 'mipsel-openwrt-linux-musl-strip' | head -1)")
+          echo "strip: $TC/mipsel-openwrt-linux-musl-strip"
+          "$TC/mipsel-openwrt-linux-musl-strip" "$BIN"
+          mkdir -p "$RUNNER_TEMP/artifact"
+          cp "$BIN" "$RUNNER_TEMP/artifact/usque-engine"
+          file "$BIN"
+          ls -lh "$BIN"
+          readelf -h "$BIN" | grep -E 'Class|Machine|Type'
+          readelf -l "$BIN" | grep -A1 'INTERP'
+          echo "== dynamic deps =="
+          readelf -d "$BIN" | grep NEEDED || true
+          sha256sum "$BIN"
+
+      - name: 上传二进制 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usque-engine-mipsel-release
+          path: ${{ runner.temp }}/artifact/usque-engine
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 上传构建日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mipsel-release-build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 14
