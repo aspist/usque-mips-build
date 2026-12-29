@@ -268,14 +268,15 @@ jobs:
           chown -R 0:0 root 2>/dev/null || true
           "${APK_BIN:-/sbin/apk}" mkpkg \
             --info "name:usque-engine" \
-            --info "version:0.1.0-r1" \
+            --info "version:0.1.0-r2" \
             --info "arch:mipsel_24kc" \
             --info "description:usque MASQUE engine (experimental mipsel_24kc port)" \
             --info "origin:usque-engine" \
             --info "url:https://github.com/GeorgeXie2333/usque-app" \
             --info "maintainer:aspist" \
+            --info "depends:libstdcpp6 libgcc1" \
             --files root \
-            --output usque-engine_0.1.0-r1_mipsel_24kc.apk
+            --output usque-engine_0.1.0-r2_mipsel_24kc.apk
           EOS
           chmod 755 "$W/mkpkg.sh"
           find "$R" -type f -printf '%m %p %s bytes\n' | sort
@@ -284,7 +285,7 @@ jobs:
         run: |
           set -euo pipefail
           W="$RUNNER_TEMP/pkg"
-          OUT="$W/usque-engine_0.1.0-r1_mipsel_24kc.apk"
+          OUT="$W/usque-engine_0.1.0-r2_mipsel_24kc.apk"
           if [ "${{ steps.apktool.outputs.tool }}" = "sdk" ]; then
             APK_BIN="$APK" sh "$W/mkpkg.sh"
           else
