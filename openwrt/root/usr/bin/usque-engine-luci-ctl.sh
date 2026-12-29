@@ -49,16 +49,20 @@ run_ctl() {
 }
 
 cmd_status() {
-    local RUNNING=false ENABLED=false CFG=false UCI_EN=false RAW p
+    local RUNNING=false AGENT_RUNNING=false AGENT_SOCK=false ENABLED=false CFG=false UCI_EN=false RAW p
     # pgrep -f would match the invoking shell's own command line; read comm instead.
     for p in /proc/[0-9]*/comm; do
-        [ "$(cat "$p" 2>/dev/null)" = "usque-engine" ] && { RUNNING=true; break; }
+        case "$(cat "$p" 2>/dev/null)" in
+            usque-engine) RUNNING=true ;;
+            usque-agent) AGENT_RUNNING=true ;;
+        esac
     done
+    [ -S "$ENGINE_DIR/agent.sock" ] && AGENT_SOCK=true
     ls /etc/rc.d/*usque-engine >/dev/null 2>&1 && ENABLED=true
     [ -f "$ENGINE_DIR/config.json" ] && CFG=true
     [ "$(uci -q get usque-engine.main.enabled)" = "1" ] && UCI_EN=true
     RAW=$(run_ctl status)
-    echo "{\"ok\":true,\"running\":$RUNNING,\"service_enabled\":$ENABLED,\"uci_enabled\":$UCI_EN,\"config_present\":$CFG,\"engine\":$RAW}"
+    echo "{\"ok\":true,\"running\":$RUNNING,\"agent_running\":$AGENT_RUNNING,\"agent_socket\":$AGENT_SOCK,\"service_enabled\":$ENABLED,\"uci_enabled\":$UCI_EN,\"config_present\":$CFG,\"engine\":$RAW}"
 }
 
 cmd_start()     { "$INITD" start   >/dev/null 2>&1 || fail "init.d start 失败, 查看日志: logread | grep usque-engine"; ok; }
