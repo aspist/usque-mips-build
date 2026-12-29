@@ -87,6 +87,26 @@ jobs:
           printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR mipsel)\nset(CMAKE_C_COMPILER %s/mipsel-openwrt-linux-musl-gcc)\nset(CMAKE_CXX_COMPILER %s/mipsel-openwrt-linux-musl-g++)\nset(CMAKE_AR %s/mipsel-openwrt-linux-musl-ar)\n' "$TC" "$TC" "$TC" > "$RUNNER_TEMP/mipsel-toolchain.cmake"
           echo "CMAKE_TOOLCHAIN_FILE=$RUNNER_TEMP/mipsel-toolchain.cmake" >> "$GITHUB_ENV"
 
+      - name: 预热依赖并解压 registry 源码
+        run: |
+          set -euo pipefail
+          # boring 的 32 位 time_t 补丁作用于 registry/src，必须先让 cargo 下载并解压
+          $CARGO fetch --target "$TARGET" 2>&1 | tail -8
+          python3 - <<'PY'
+          import glob, os, tarfile
+          home = os.path.expanduser('~')
+          caches = glob.glob(home + '/.cargo/registry/cache/*/boring-4.22.0.crate')
+          for c in caches:
+              d = c.replace('/cache/', '/src/')
+              os.makedirs(d, exist_ok=True)
+              with tarfile.open(c) as t:
+                  t.extractall(d)
+              print('extracted', c, '->', d)
+          src = glob.glob(home + '/.cargo/registry/src/*/boring-4.22.0/src/asn1.rs')
+          print('boring asn1.rs:', src)
+          assert src, 'boring source not available for patching'
+          PY
+
       - name: 应用 32 位适配补丁（仅 runner 内）
         run: |
           set -euo pipefail
@@ -142,12 +162,15 @@ jobs:
           for old, new in fixes:
               t = t.replace(old, new)
           uf.write_text(t)
+          n = 0
           for p in glob.glob('/home/runner/.cargo/registry/src/*/boring-4.22.0/src/asn1.rs'):
               t = open(p).read().replace('ASN1_TIME_set(ptr::null_mut(), time)', 'ASN1_TIME_set(ptr::null_mut(), time.into())')
-              open(p, 'w').write(t)
+              open(p, 'w').write(t); n += 1
           for p in glob.glob('/home/runner/.cargo/registry/src/*/boring-4.22.0/src/x509/verify.rs'):
               t = open(p).read().replace('X509_VERIFY_PARAM_set_time(self.as_ptr(), time)', 'X509_VERIFY_PARAM_set_time(self.as_ptr(), time.into())')
-              open(p, 'w').write(t)
+              open(p, 'w').write(t); n += 1
+          print('patched boring crate files:', n)
+          assert n == 2, 'boring time_t patch did not apply'
           ub = root / 'crates/usque-transport/src/udp_io/unix_batch.rs'
           lines = ub.read_text().splitlines(True)
           for i, l in enumerate(lines):
