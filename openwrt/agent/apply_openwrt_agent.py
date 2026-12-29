@@ -183,6 +183,84 @@ sub(
     key.starts_with(b"LD_")""",
 )
 
+# OpenWrt kernels commonly disable CONFIG_PROC_PAGE_MONITOR, so /proc/<pid>/smaps
+# does not exist. Fall back to /proc/<pid>/maps and keep the exact root-owned
+# path/device/inode verification; smaps page accounting is unavailable there.
+sub(
+    "crates/usque-agent/src/linux/auth.rs",
+    """    let mut mappings = String::new();
+    File::open(format!("/proc/{pid}/smaps"))?
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_string(&mut mappings)?;
+    if mappings.len() > 8 * 1024 * 1024 {
+        return Err(denied(
+            Rejection::ExecutableMapping,
+            "Engine memory mappings exceed limit",
+        ));
+    }
+    verify_mappings(
+        &executable_mappings(&mappings)?,
+        known,
+        trusted_file_has_identity,
+    )
+}""",
+    """    let mut mappings = String::new();
+    let smaps_available = match File::open(format!("/proc/{pid}/smaps")) {
+        Ok(mut file) => {
+            file.take(8 * 1024 * 1024 + 1)
+                .read_to_string(&mut mappings)?;
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if mappings.len() > 8 * 1024 * 1024 {
+        return Err(denied(
+            Rejection::ExecutableMapping,
+            "Engine memory mappings exceed limit",
+        ));
+    }
+    let executable = if smaps_available {
+        executable_mappings(&mappings)?
+    } else {
+        mappings.clear();
+        File::open(format!("/proc/{pid}/maps"))?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_string(&mut mappings)?;
+        if mappings.len() > 8 * 1024 * 1024 {
+            return Err(denied(
+                Rejection::ExecutableMapping,
+                "Engine memory mappings exceed limit",
+            ));
+        }
+        executable_mapping_lines(&mappings)
+    };
+    verify_mappings(&executable, known, trusted_file_has_identity)
+}
+
+/// Address/permission/inode lines in /proc/<pid>/maps (no smaps page accounting).
+fn executable_mapping_lines(maps: &str) -> Vec<&str> {
+    maps.lines()
+        .filter(|line| {
+            let mut parts = line.split_whitespace();
+            let address = parts.next().unwrap_or_default();
+            let is_range = address.split_once('-').is_some_and(|(start, end)| {
+                !start.is_empty()
+                    && !end.is_empty()
+                    && start
+                        .bytes()
+                        .chain(end.bytes())
+                        .all(|byte| byte.is_ascii_hexdigit())
+            });
+            is_range
+                && parts
+                    .next()
+                    .is_some_and(|permissions| permissions.contains('x'))
+        })
+        .collect()
+}""",
+)
+
 # ---------------------------------------------------------------------------
 # 5. DnsReceipt: journaled OpenWrt dnsmasq upstream snapshot.
 # ---------------------------------------------------------------------------
