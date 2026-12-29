@@ -299,9 +299,9 @@ jobs:
                     "$R/etc/init.d/usque-engine" "$R/etc/init.d/usque-agent"
           # CallerPolicy::load() verifies this exact digest against /usr/bin/usque-engine
           # before accepting any Agent IPC from the Engine.
-          python3 - <<'PY'
-          import hashlib, json, pathlib
-          root = pathlib.Path('$R')
+          python3 - "$R" <<'PY'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
           engine = root / 'usr/bin/usque-engine'
           sha = hashlib.sha256(engine.read_bytes()).hexdigest()
           record = {
