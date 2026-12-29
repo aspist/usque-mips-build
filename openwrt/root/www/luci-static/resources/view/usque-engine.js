@@ -89,8 +89,10 @@ return view.extend({
 	handleAction: function (cmd) {
 		var self = this;
 		return ctl(cmd).then(function (r) {
-			if (!r.ok)
-				alert(_('操作失败') + ': ' + (r.error || cmd));
+			if (!r.ok) {
+				var e = (r.error && typeof r.error === 'object') ? (r.error.message || r.error.code) : r.error;
+				alert(_('操作失败') + ': ' + (e || cmd));
+			}
 			return self.reloadStatus();
 		});
 	},
@@ -144,7 +146,8 @@ return view.extend({
 		rows.push(E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:8px' }, [
 			btn(_('连接'), 'connect', 'c-button-action'),
 			btn(_('断开'), 'disconnect'),
-			btn(_('重连'), 'retry')
+			btn(_('重连'), 'retry'),
+			btn(_('导入 WARP 凭据'), 'provision')
 		]));
 
 		if (!engine.ok)
