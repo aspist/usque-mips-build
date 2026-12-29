@@ -171,9 +171,10 @@ sub(
     """fn unsafe_loader_variable(key: &[u8]) -> bool {
     key.starts_with(b"LD_")""",
     """fn unsafe_loader_variable(variable: &[u8]) -> bool {
-    let (key, value) = variable
-        .split_once(|byte| *byte == b'=')
-        .unwrap_or((variable, b""));
+    let (key, value) = match variable.iter().position(|byte| *byte == b'=') {
+        Some(index) => (&variable[..index], &variable[index + 1..]),
+        None => (variable, &b""[..]),
+    };
     if key == b"LD_PRELOAD" && value == b"/lib/libsetlbf.so" {
         return !open_trusted_system_file(Path::new("/lib/libsetlbf.so"))
             .and_then(|file| Ok(file.metadata().is_ok_and(|m| m.is_file())))
