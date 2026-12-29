@@ -28,7 +28,7 @@ pub fn probe() -> io::Result<DnsReceipt> {
 }
 
 pub fn capture() -> io::Result<OpenWrtDns> {
-    let servers = uci_output(&["-q", "get", &format!("{DNSMASQ_SECTION}.server")])?
+    let servers: Vec<String> = uci_output(&["-q", "get", &format!("{DNSMASQ_SECTION}.server")])?
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
