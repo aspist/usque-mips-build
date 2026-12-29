@@ -28,6 +28,14 @@ jobs:
           ref: 229ba9f7a3028d03c20029c1b717eb1f65a942d0
           persist-credentials: false
 
+      - name: 检出 OpenWrt 移植资源
+        uses: actions/checkout@v4
+        with:
+          repository: aspist/usque-mips-build
+          ref: main
+          path: port-assets
+          persist-credentials: false
+
       - name: 安装 Rust 工具链与 rust-src
         run: |
           set -euo pipefail
@@ -182,11 +190,32 @@ jobs:
           print('patches applied')
           PY
 
+      - name: 注入 usque-ctl 控制客户端
+        run: |
+          set -euo pipefail
+          mkdir -p crates/usque-engine/src/bin
+          cp port-assets/openwrt/ctl/usque-ctl.rs crates/usque-engine/src/bin/usque-ctl.rs
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('crates/usque-engine/Cargo.toml')
+          t = p.read_text()
+          if 'name = "usque-ctl"' not in t:
+              t += '\n[[bin]]\nname = "usque-ctl"\npath = "src/bin/usque-ctl.rs"\n'
+              p.write_text(t)
+          print('usque-ctl bin target registered')
+          PY
+
       - name: release 构建 usque-engine
         run: |
           set -euo pipefail
           $CARGO build --release -Z build-std=std,panic_abort --target "$TARGET" \
             -p usque-engine --bin usque-engine 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: release 构建 usque-ctl
+        run: |
+          set -euo pipefail
+          $CARGO build --release -Z build-std=std,panic_abort --target "$TARGET" \
+            -p usque-engine --bin usque-ctl 2>&1 | tee "$RUNNER_TEMP/ctl-build.log"
 
       - name: strip 并检查产物
         run: |
@@ -195,10 +224,13 @@ jobs:
           TC=$(dirname "$(find "$RUNNER_TEMP/sdk/staging_dir" -name 'mipsel-openwrt-linux-musl-strip' | head -1)")
           echo "strip: $TC/mipsel-openwrt-linux-musl-strip"
           "$TC/mipsel-openwrt-linux-musl-strip" "$BIN"
+          CTL="target/$TARGET/release/usque-ctl"
+          "$TC/mipsel-openwrt-linux-musl-strip" "$CTL"
           mkdir -p "$RUNNER_TEMP/artifact"
           cp "$BIN" "$RUNNER_TEMP/artifact/usque-engine"
-          file "$BIN"
-          ls -lh "$BIN"
+          cp "$CTL" "$RUNNER_TEMP/artifact/usque-ctl"
+          file "$BIN" "$CTL"
+          ls -lh "$BIN" "$CTL"
           readelf -h "$BIN" | grep -E 'Class|Machine|Type'
           readelf -l "$BIN" | grep -A1 'INTERP'
           echo "== dynamic deps =="
@@ -226,39 +258,15 @@ jobs:
           set -euo pipefail
           W="$RUNNER_TEMP/pkg"
           R="$W/root"
-          rm -rf "$W"; mkdir -p "$R/usr/bin" "$R/etc/init.d" "$R/etc/config" "$R/lib/apk/packages"
-          # 设备上已有 Go 版 usque，占用了 /etc/init.d/usque 与 /etc/config/usque；
-          # Rust engine 包一律使用 usque-engine 前缀，避免覆盖或混淆
+          rm -rf "$W"; mkdir -p "$R/lib/apk/packages"
+          # 设备上已有 Go 版 usque（/etc/init.d/usque、/etc/config/usque）；
+          # Rust engine 包一律使用 usque-engine 前缀隔离。
+          # LuCI 视图/菜单/ACL/init/ctl 脚本来自验证仓库的 openwrt/root/。
+          cp -a port-assets/openwrt/root/. "$R/"
           cp "$RUNNER_TEMP/artifact/usque-engine" "$R/usr/bin/usque-engine"
-          chmod 755 "$R/usr/bin/usque-engine"
-          cat > "$R/etc/init.d/usque-engine" <<'EOS'
-          #!/bin/sh /etc/rc.common
-          USE_PROCD=1
-          START=95
-          STOP=10
-
-          start_service() {
-              config_load usque-engine
-              local enabled config_file socket
-              config_get_bool enabled main enabled 0
-              [ "$enabled" -eq 1 ] || return 0
-              config_get config_file main config_file /etc/usque/config.json
-              config_get socket main socket /var/run/usque-engine.sock
-              procd_open_instance
-              procd_set_param command /usr/bin/usque-engine --config "$config_file" --socket "$socket"
-              procd_set_param respawn
-              procd_set_param stdout 1
-              procd_set_param stderr 1
-              procd_close_instance
-          }
-          EOS
-          chmod 755 "$R/etc/init.d/usque-engine"
-          cat > "$R/etc/config/usque-engine" <<'EOS'
-          config usque-engine 'main'
-              option enabled '0'
-              option config_file '/etc/usque-engine/config.json'
-              option socket '/var/run/usque-engine.sock'
-          EOS
+          cp "$RUNNER_TEMP/artifact/usque-ctl" "$R/usr/bin/usque-ctl"
+          chmod 755 "$R/usr/bin/usque-engine" "$R/usr/bin/usque-ctl" \
+                    "$R/usr/bin/usque-engine-luci-ctl.sh" "$R/etc/init.d/usque-engine"
           echo "/etc/config/usque-engine" > "$R/lib/apk/packages/usque-engine.conffiles"
           printf '/etc/config/usque-engine %s\n' "$(sha256sum "$R/etc/config/usque-engine" | cut -d' ' -f1)" > "$R/lib/apk/packages/usque-engine.conffiles_static"
           cat > "$W/mkpkg.sh" <<'EOS'
@@ -268,15 +276,15 @@ jobs:
           chown -R 0:0 root 2>/dev/null || true
           "${APK_BIN:-/sbin/apk}" mkpkg \
             --info "name:usque-engine" \
-            --info "version:0.1.0-r2" \
+            --info "version:0.1.0-r3" \
             --info "arch:mipsel_24kc" \
-            --info "description:usque MASQUE engine (experimental mipsel_24kc port)" \
+            --info "description:usque MASQUE engine with LuCI control (mipsel_24kc port)" \
             --info "origin:usque-engine" \
             --info "url:https://github.com/GeorgeXie2333/usque-app" \
             --info "maintainer:aspist" \
             --info "depends:libstdcpp6 libgcc1" \
             --files root \
-            --output usque-engine_0.1.0-r2_mipsel_24kc.apk
+            --output usque-engine_0.1.0-r3_mipsel_24kc.apk
           EOS
           chmod 755 "$W/mkpkg.sh"
           find "$R" -type f -printf '%m %p %s bytes\n' | sort
@@ -285,7 +293,7 @@ jobs:
         run: |
           set -euo pipefail
           W="$RUNNER_TEMP/pkg"
-          OUT="$W/usque-engine_0.1.0-r2_mipsel_24kc.apk"
+          OUT="$W/usque-engine_0.1.0-r3_mipsel_24kc.apk"
           if [ "${{ steps.apktool.outputs.tool }}" = "sdk" ]; then
             APK_BIN="$APK" sh "$W/mkpkg.sh"
           else
