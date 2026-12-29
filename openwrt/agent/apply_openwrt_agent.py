@@ -154,6 +154,34 @@ sub(
         // A pidfd pins the process independently of PID reuse.""",
 )
 
+# OpenWrt procd injects LD_PRELOAD=/lib/libsetlbf.so into every service for
+# UBIFS. Permit only that exact root-owned system library; all other LD_*
+# overrides stay rejected.
+sub(
+    "crates/usque-agent/src/linux/auth.rs",
+    """        let key = variable
+            .split(|byte| *byte == b'=')
+            .next()
+            .unwrap_or_default();
+        if unsafe_loader_variable(key) {""",
+    """        if unsafe_loader_variable(variable) {""",
+)
+sub(
+    "crates/usque-agent/src/linux/auth.rs",
+    """fn unsafe_loader_variable(key: &[u8]) -> bool {
+    key.starts_with(b"LD_")""",
+    """fn unsafe_loader_variable(variable: &[u8]) -> bool {
+    let (key, value) = variable
+        .split_once(|byte| *byte == b'=')
+        .unwrap_or((variable, b""));
+    if key == b"LD_PRELOAD" && value == b"/lib/libsetlbf.so" {
+        return !open_trusted_system_file(Path::new("/lib/libsetlbf.so"))
+            .and_then(|file| Ok(file.metadata().is_ok_and(|m| m.is_file())))
+            .unwrap_or(false);
+    }
+    key.starts_with(b"LD_")""",
+)
+
 # ---------------------------------------------------------------------------
 # 5. DnsReceipt: journaled OpenWrt dnsmasq upstream snapshot.
 # ---------------------------------------------------------------------------
