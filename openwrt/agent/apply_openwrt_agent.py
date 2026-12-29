@@ -561,6 +561,35 @@ sub(
     "fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o666))?;",
     "fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o600))?;",
 )
+# Port-only diagnostic: log the exact AgentError returned to the Engine so
+# OpenWrt failures are visible in logread instead of an empty Engine detail.
+sub(
+    "crates/usque-agent/src/linux/server.rs",
+    """            Err(error) => (
+                AgentResponse {
+                    request_id: request.request_id,
+                    error: Some(agent_error(error)),
+                    payload: None,
+                },
+                None,
+            ),""",
+    """            Err(error) => {
+                let agent_error = agent_error(error);
+                tracing::warn!(
+                    agent_error_code = agent_error.code.as_str(),
+                    "Linux Agent request failed: {}",
+                    agent_error.message
+                );
+                (
+                    AgentResponse {
+                        request_id: request.request_id,
+                        error: Some(agent_error),
+                        payload: None,
+                    },
+                    None,
+                )
+            }""",
+)
 
 # ---------------------------------------------------------------------------
 # 8. Engine side: match agent socket, observation paths, MIPS seccomp arch.
