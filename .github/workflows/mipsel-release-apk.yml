@@ -126,7 +126,6 @@ jobs:
           t = ws.read_text()
           if 'portable-atomic = ' not in t:
               t = t.replace('[workspace.dependencies]\n', '[workspace.dependencies]\nportable-atomic = { version = "1", features = ["fallback"] }\n', 1)
-          t += '\n[profile.release]\nopt-level = "s"\nlto = "thin"\ncodegen-units = 1\npanic = "abort"\nstrip = "symbols"\n'
           ws.write_text(t)
           uf = root / 'crates/usque-ipc/src/unix_fd.rs'
           t = uf.read_text()
@@ -183,11 +182,106 @@ jobs:
           readelf -d "$BIN" | grep NEEDED || true
           sha256sum "$BIN"
 
-      - name: 上传二进制 artifact
+      - name: 探测 apk mkpkg 工具
+        id: apktool
+        run: |
+          set -euo pipefail
+          HOST_APK="$RUNNER_TEMP/sdk/staging_dir/host/bin/apk"
+          echo "== SDK host apk =="
+          ls -l "$HOST_APK" 2>/dev/null || echo "(SDK 无 host apk)"
+          if [ -x "$HOST_APK" ] && "$HOST_APK" mkpkg --help >/dev/null 2>&1; then
+            echo "tool=sdk" >> "$GITHUB_OUTPUT"
+            echo "APK=$HOST_APK" >> "$GITHUB_ENV"
+            echo "SDK host apk 支持 mkpkg"
+          else
+            echo "tool=docker" >> "$GITHUB_OUTPUT"
+            echo "改用 alpine:3.23 容器内的 apk-tools 3"
+          fi
+
+      - name: 组装 apk 包内容
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/pkg"
+          R="$W/root"
+          rm -rf "$W"; mkdir -p "$R/usr/bin" "$R/etc/init.d" "$R/etc/config" "$R/lib/apk/packages"
+          cp "$RUNNER_TEMP/artifact/usque-engine" "$R/usr/bin/usque-engine"
+          chmod 755 "$R/usr/bin/usque-engine"
+          cat > "$R/etc/init.d/usque-engine" <<'EOS'
+          #!/bin/sh /etc/rc.common
+          USE_PROCD=1
+          START=95
+          STOP=10
+
+          start_service() {
+              config_load usque
+              local enabled config_file socket
+              config_get_bool enabled main enabled 0
+              [ "$enabled" -eq 1 ] || return 0
+              config_get config_file main config_file /etc/usque/config.json
+              config_get socket main socket /var/run/usque-engine.sock
+              procd_open_instance
+              procd_set_param command /usr/bin/usque-engine --config "$config_file" --socket "$socket"
+              procd_set_param respawn
+              procd_set_param stdout 1
+              procd_set_param stderr 1
+              procd_close_instance
+          }
+          EOS
+          chmod 755 "$R/etc/init.d/usque-engine"
+          cat > "$R/etc/config/usque" <<'EOS'
+          config usque 'main'
+              option enabled '0'
+              option config_file '/etc/usque/config.json'
+              option socket '/var/run/usque-engine.sock'
+          EOS
+          echo "/etc/config/usque" > "$R/lib/apk/packages/usque-engine.conffiles"
+          printf '/etc/config/usque %s\n' "$(sha256sum "$R/etc/config/usque" | cut -d' ' -f1)" > "$R/lib/apk/packages/usque-engine.conffiles_static"
+          cat > "$W/mkpkg.sh" <<'EOS'
+          #!/bin/sh
+          set -eu
+          cd "$(dirname "$0")"
+          chown -R 0:0 root 2>/dev/null || true
+          "${APK_BIN:-/sbin/apk}" mkpkg \
+            --info "name:usque-engine" \
+            --info "version:0.1.0-r1" \
+            --info "arch:mipsel_24kc" \
+            --info "description:usque MASQUE engine (experimental mipsel_24kc port)" \
+            --info "origin:usque-engine" \
+            --info "url:https://github.com/GeorgeXie2333/usque-app" \
+            --info "maintainer:aspist" \
+            --files root \
+            --output usque-engine_0.1.0-r1_mipsel_24kc.apk
+          EOS
+          chmod 755 "$W/mkpkg.sh"
+          find "$R" -type f -printf '%m %p %s bytes\n' | sort
+
+      - name: 生成 ADB v3 apk 包
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/pkg"
+          OUT="$W/usque-engine_0.1.0-r1_mipsel_24kc.apk"
+          if [ "${{ steps.apktool.outputs.tool }}" = "sdk" ]; then
+            APK_BIN="$APK" sh "$W/mkpkg.sh"
+          else
+            docker run --rm -v "$W:/work" alpine:3.23 sh /work/mkpkg.sh
+          fi
+          test -f "$OUT"
+          ls -lh "$OUT"
+          python3 -c "
+          import sys
+          d = open(sys.argv[1], 'rb').read()
+          print('magic:', d[:4], 'size:', len(d))
+          assert d[:4] == b'ADBd', 'not an ADB v3 package'
+          " "$OUT"
+          cp "$OUT" "$RUNNER_TEMP/artifact/"
+          echo "== artifact 内容 =="
+          ls -lh "$RUNNER_TEMP/artifact/"
+
+      - name: 上传二进制与 apk 包 artifact
         uses: actions/upload-artifact@v4
         with:
           name: usque-engine-mipsel-release
-          path: ${{ runner.temp }}/artifact/usque-engine
+          path: ${{ runner.temp }}/artifact/
           if-no-files-found: error
           retention-days: 14
 
