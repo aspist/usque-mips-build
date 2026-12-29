@@ -71,11 +71,12 @@ jobs:
         run: |
           set -euo pipefail
           SDK="$RUNNER_TEMP/sdk"
+          SYSROOT="$SDK/staging_dir/target-mipsel_24kc_musl"
           TC=$(dirname "$(find "$SDK/staging_dir" -name 'mipsel-openwrt-linux-musl-gcc' | head -1)")
           echo "toolchain bin: $TC"
           test -x "$TC/mipsel-openwrt-linux-musl-g++"
           echo "PATH=$TC:$PATH" >> "$GITHUB_ENV"
-          echo "STAGING_DIR=$SDK/staging_dir/target-mipsel_24kc_musl" >> "$GITHUB_ENV"
+          echo "STAGING_DIR=$SYSROOT" >> "$GITHUB_ENV"
           echo "CC=$TC/mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
           echo "CXX=$TC/mipsel-openwrt-linux-musl-g++" >> "$GITHUB_ENV"
           echo "AR=$TC/mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
@@ -86,11 +87,13 @@ jobs:
           echo "AR_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
           echo "TARGET_CFLAGS=-pipe -mno-branch-likely -mips32r2 -mtune=24kc -msoft-float" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=$SYSROOT -I$SYSROOT/usr/include" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS_mipsel_unknown_linux_musl=--sysroot=$SYSROOT -I$SYSROOT/usr/include" >> "$GITHUB_ENV"
           printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR mipsel)\nset(CMAKE_C_COMPILER %s/mipsel-openwrt-linux-musl-gcc)\nset(CMAKE_CXX_COMPILER %s/mipsel-openwrt-linux-musl-g++)\nset(CMAKE_AR %s/mipsel-openwrt-linux-musl-ar)\n' "$TC" "$TC" "$TC" > "$RUNNER_TEMP/mipsel-toolchain.cmake"
           echo "CMAKE_TOOLCHAIN_FILE=$RUNNER_TEMP/mipsel-toolchain.cmake" >> "$GITHUB_ENV"
           cat "$RUNNER_TEMP/mipsel-toolchain.cmake"
 
-      - name: 阶段 A - 纯 Rust crate 的 build-std 检查
+      - name: 阶段 A - 原始代码纯 Rust crate
         id: stage_a
         continue-on-error: true
         run: |
@@ -98,13 +101,80 @@ jobs:
           $CARGO check --locked -Z build-std=std,panic_abort --target "$TARGET" \
             -p usque-protocol -p usque-http-body -p usque-core --lib 2>&1 | tee "$RUNNER_TEMP/stage-a.log"
 
-      - name: 阶段 B - usque-transport 与原生依赖
+      - name: 阶段 B - 原始代码 usque-transport
         id: stage_b
         continue-on-error: true
         run: |
           set -euo pipefail
           $CARGO check --locked -Z build-std=std,panic_abort --target "$TARGET" \
             -p usque-transport --lib 2>&1 | tee "$RUNNER_TEMP/stage-b.log"
+
+      - name: 试验性补丁 - portable-atomic 提供 64 位原子
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re
+          root = pathlib.Path('.')
+          touched = set()
+          def fix_group(m):
+              items = [x.strip() for x in m.group(1).split(',') if x.strip()]
+              big = [x for x in items if x in ('AtomicU64', 'AtomicI64')]
+              rest = [x for x in items if x not in ('AtomicU64', 'AtomicI64')]
+              out = []
+              if big: out.append('use portable_atomic::{%s};' % ', '.join(big))
+              if rest: out.append('use std::sync::atomic::{%s};' % ', '.join(rest))
+              return '\n'.join(out)
+          def fix_nested(m):
+              items = [x.strip() for x in m.group(1).split(',') if x.strip()]
+              big = [x for x in items if x.startswith('atomic::AtomicU64') or x.startswith('atomic::AtomicI64')]
+              rest = [x for x in items if x not in big]
+              out = []
+              if big: out.append('use portable_atomic::{%s};' % ', '.join(x.split('::')[-1] for x in big))
+              if rest: out.append('use std::sync::{%s};' % ', '.join(rest))
+              return '\n'.join(out)
+          for p in root.glob('crates/*/src/**/*.rs'):
+              t = p.read_text()
+              if 'AtomicU64' not in t and 'AtomicI64' not in t:
+                  continue
+              t = t.replace('std::sync::atomic::AtomicU64', 'portable_atomic::AtomicU64')
+              t = t.replace('std::sync::atomic::AtomicI64', 'portable_atomic::AtomicI64')
+              t = re.sub(r'use std::sync::atomic::\{([^}]*)\};', fix_group, t)
+              t = re.sub(r'use std::sync::\{([^}]*)\};', fix_nested, t)
+              p.write_text(t)
+              touched.add(root / 'crates' / p.relative_to(root).parts[1] / 'Cargo.toml')
+          for m in sorted(touched):
+              t = m.read_text()
+              if 'portable-atomic' not in t:
+                  t = t.replace('[dependencies]\n', '[dependencies]\nportable-atomic.workspace = true\n', 1)
+                  m.write_text(t)
+          ws = root / 'Cargo.toml'
+          t = ws.read_text()
+          if 'portable-atomic = ' not in t:
+              t = t.replace('[workspace.dependencies]\n', '[workspace.dependencies]\nportable-atomic = { version = "1", features = ["fallback"] }\n', 1)
+              ws.write_text(t)
+          print('patched manifests:', [str(x) for x in sorted(touched)])
+          PY
+          git diff --stat | tail -20
+
+      - name: 阶段 C - 补丁后 check 整个引擎
+        id: stage_c
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          $CARGO check -Z build-std=std,panic_abort --target "$TARGET" \
+            -p usque-engine --bin usque-engine 2>&1 | tee "$RUNNER_TEMP/stage-c.log"
+
+      - name: 阶段 D - 补丁后链接引擎二进制
+        id: stage_d
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          $CARGO build -Z build-std=std,panic_abort --target "$TARGET" \
+            -p usque-engine --bin usque-engine 2>&1 | tee "$RUNNER_TEMP/stage-d.log"
+          BIN="target/$TARGET/debug/usque-engine"
+          file "$BIN"
+          ls -lh "$BIN"
+          readelf -h "$BIN" | grep -E 'Class|Machine|Type'
 
       - name: 汇总结果
         if: always()
@@ -113,8 +183,10 @@ jobs:
             echo "## mipsel 交叉编译探测"
             echo "- Rust: $(rustc --version)"
             echo "- target: $TARGET"
-            echo "- 阶段 A: ${{ steps.stage_a.outcome }}"
-            echo "- 阶段 B: ${{ steps.stage_b.outcome }}"
+            echo "- 阶段 A 原始代码纯 Rust: ${{ steps.stage_a.outcome }}"
+            echo "- 阶段 B 原始代码 transport: ${{ steps.stage_b.outcome }}"
+            echo "- 阶段 C 补丁后 check 引擎: ${{ steps.stage_c.outcome }}"
+            echo "- 阶段 D 补丁后链接引擎: ${{ steps.stage_d.outcome }}"
             for f in "$RUNNER_TEMP"/stage-*.log; do
               test -f "$f" || continue
               echo "### $(basename "$f") (末 40 行)"
