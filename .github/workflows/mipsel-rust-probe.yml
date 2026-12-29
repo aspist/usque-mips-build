@@ -1,0 +1,134 @@
+name: 探测 usque-app 的 mipsel 交叉编译
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTC_BOOTSTRAP: "1"
+  RUST_TOOLCHAIN: 1.97.1
+  OPENWRT_RELEASE: 23.05.4
+  TARGET: mipsel-unknown-linux-musl
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  probe:
+    name: mipsel-unknown-linux-musl 编译探测
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: 检出 usque-app 源码
+        uses: actions/checkout@v4
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: 229ba9f7a3028d03c20029c1b717eb1f65a942d0
+          persist-credentials: false
+
+      - name: 安装 Rust 工具链与 rust-src
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rust-src
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+          if cargo -Z help >/dev/null 2>&1; then
+            echo "CARGO=cargo" >> "$GITHUB_ENV"
+            echo "cargo accepts -Z (RUSTC_BOOTSTRAP=1)"
+          else
+            rustup toolchain install nightly --profile minimal --component rust-src
+            echo "CARGO=cargo +nightly" >> "$GITHUB_ENV"
+            echo "cargo rejects -Z, falling back to nightly cargo"
+          fi
+
+      - name: 探测目标支持与原子能力
+        run: |
+          set -euo pipefail
+          echo "### mips targets in rustc"
+          rustc --print target-list | grep mips || true
+          echo "### cfg for $TARGET"
+          rustc --print cfg --target "$TARGET" | grep -E 'target_(arch|env|os|pointer_width|has_atomic|cpu|feature)' || true
+
+      - name: 安装 host 构建工具
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang pkg-config
+
+      - name: 下载 OpenWrt SDK
+        run: |
+          set -euo pipefail
+          SDK="openwrt-sdk-${OPENWRT_RELEASE}-ramips-mt7621_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
+          curl -fsSLO "https://downloads.openwrt.org/releases/${OPENWRT_RELEASE}/targets/ramips/mt7621/$SDK"
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar -xJf "$SDK" -C "$RUNNER_TEMP/sdk" --strip-components=1
+          find "$RUNNER_TEMP/sdk/staging_dir" -maxdepth 4 -name 'mipsel-openwrt-linux-musl-gcc' -print
+
+      - name: 配置交叉环境
+        run: |
+          set -euo pipefail
+          SDK="$RUNNER_TEMP/sdk"
+          TC=$(dirname "$(find "$SDK/staging_dir" -name 'mipsel-openwrt-linux-musl-gcc' | head -1)")
+          echo "toolchain bin: $TC"
+          test -x "$TC/mipsel-openwrt-linux-musl-g++"
+          echo "PATH=$TC:$PATH" >> "$GITHUB_ENV"
+          echo "STAGING_DIR=$SDK/staging_dir/target-mipsel_24kc_musl" >> "$GITHUB_ENV"
+          echo "CC=$TC/mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "CXX=$TC/mipsel-openwrt-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "AR=$TC/mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
+          echo "TARGET_CC=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "TARGET_CXX=mipsel-openwrt-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "CC_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "CXX_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-g++" >> "$GITHUB_ENV"
+          echo "AR_mipsel_unknown_linux_musl=mipsel-openwrt-linux-musl-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER=mipsel-openwrt-linux-musl-gcc" >> "$GITHUB_ENV"
+          echo "TARGET_CFLAGS=-pipe -mno-branch-likely -mips32r2 -mtune=24kc -msoft-float" >> "$GITHUB_ENV"
+          printf 'set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR mipsel)\nset(CMAKE_C_COMPILER %s/mipsel-openwrt-linux-musl-gcc)\nset(CMAKE_CXX_COMPILER %s/mipsel-openwrt-linux-musl-g++)\nset(CMAKE_AR %s/mipsel-openwrt-linux-musl-ar)\n' "$TC" "$TC" "$TC" > "$RUNNER_TEMP/mipsel-toolchain.cmake"
+          echo "CMAKE_TOOLCHAIN_FILE=$RUNNER_TEMP/mipsel-toolchain.cmake" >> "$GITHUB_ENV"
+          cat "$RUNNER_TEMP/mipsel-toolchain.cmake"
+
+      - name: 阶段 A - 纯 Rust crate 的 build-std 检查
+        id: stage_a
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          $CARGO check --locked -Z build-std=std,panic_abort --target "$TARGET" \
+            -p usque-protocol -p usque-http-body -p usque-core --lib 2>&1 | tee "$RUNNER_TEMP/stage-a.log"
+
+      - name: 阶段 B - usque-transport 与原生依赖
+        id: stage_b
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          $CARGO check --locked -Z build-std=std,panic_abort --target "$TARGET" \
+            -p usque-transport --lib 2>&1 | tee "$RUNNER_TEMP/stage-b.log"
+
+      - name: 汇总结果
+        if: always()
+        run: |
+          {
+            echo "## mipsel 交叉编译探测"
+            echo "- Rust: $(rustc --version)"
+            echo "- target: $TARGET"
+            echo "- 阶段 A: ${{ steps.stage_a.outcome }}"
+            echo "- 阶段 B: ${{ steps.stage_b.outcome }}"
+            for f in "$RUNNER_TEMP"/stage-*.log; do
+              test -f "$f" || continue
+              echo "### $(basename "$f") (末 40 行)"
+              echo '```'
+              tail -40 "$f"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传完整日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mipsel-probe-logs
+          path: ${{ runner.temp }}/stage-*.log
+          if-no-files-found: ignore
+          retention-days: 14
