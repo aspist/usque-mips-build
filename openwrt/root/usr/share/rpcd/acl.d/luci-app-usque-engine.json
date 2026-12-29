@@ -1,0 +1,25 @@
+{
+	"luci-app-usque-engine": {
+		"description": "Rust usque-engine LuCI 页面权限",
+		"read": {
+			"file": {
+				"/usr/bin/usque-engine-luci-ctl.sh": [ "exec" ],
+				"/usr/bin/usque-engine-luci-ctl.sh *": [ "exec" ]
+			},
+			"ubus": {
+				"uci": [ "get" ]
+			},
+			"uci": {
+				"usque-engine": [ "read" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"uci": [ "set", "add", "delete" ]
+			},
+			"uci": {
+				"usque-engine": [ "write" ]
+			}
+		}
+	}
+}
