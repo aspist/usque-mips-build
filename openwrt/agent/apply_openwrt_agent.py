@@ -402,16 +402,21 @@ sub(
         super::dns::DnsReceipt::Resolved => {
             (|| -> io::Result<()> {""",
 )
-# MIPS32 musl defines libc::Ioctl as i32 (c_ulong on x86_64/aarch64).
+# MIPS32 musl defines libc::Ioctl as i32 (c_ulong on x86_64/aarch64). MIPS
+# also uses a different _IOC encoding: NONE=1, READ=2, WRITE=4, DIRSHIFT=29
+# (asm-generic uses 0/2/1 and 30). On MIPS TUNGETIFF=_IOR('T',210,int) is
+# 0x4004_54d2 and TUNSETIFF=_IOW('T',202,int) is 0x8004_54ca -- the generic
+# encodings are swapped, so passing them makes tun_chr_ioctl fall through to
+# an unattached tun_file and return EBADFD ("File descriptor in bad state").
 sub(
     "crates/usque-agent/src/linux/network.rs",
     "0x8004_54d2 as libc::c_ulong,",
-    "0x8004_54d2_u32 as libc::Ioctl,",
+    "0x4004_54d2_u32 as libc::Ioctl,",
 )
 sub(
     "crates/usque-agent/src/linux/network.rs",
     "0x4004_54ca as libc::c_ulong,",
-    "0x4004_54ca_u32 as libc::Ioctl,",
+    "0x8004_54ca_u32 as libc::Ioctl,",
 )
 sub(
     "crates/usque-agent/src/linux/coordinator.rs",
