@@ -28,12 +28,14 @@ pub fn probe() -> io::Result<DnsReceipt> {
 }
 
 pub fn capture() -> io::Result<OpenWrtDns> {
-    let servers: Vec<String> = uci_output(&["-q", "get", &format!("{DNSMASQ_SECTION}.server")])?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
+    // `uci -q get` prints list values on ONE space-separated line, e.g.
+    // "1.1.1.1 2606:4700:4700::1111"; splitting on lines would collapse them
+    // into a single bogus server and fail the post-apply readback check.
+    let servers: Vec<String> =
+        match uci_optional(&["-q", "get", &format!("{DNSMASQ_SECTION}.server")])? {
+            Some(text) => text.split_whitespace().map(str::to_owned).collect(),
+            None => Vec::new(),
+        };
     if servers.len() > MAX_SERVERS {
         return Err(unavailable("OpenWrt dnsmasq has too many upstream servers"));
     }
