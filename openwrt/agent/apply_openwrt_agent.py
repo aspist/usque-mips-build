@@ -154,6 +154,20 @@ sub(
         // A pidfd pins the process independently of PID reuse.""",
 )
 
+# The recovery journal rejects a zero uid because desktop Linux runs the
+# Engine as an ordinary user. On OpenWrt there is no such account, so the
+# root Engine allowed by auth.rs must also be accepted here; caller
+# integrity still comes from the installed Engine digest and /proc checks.
+sub(
+    "crates/usque-agent/src/linux/journal.rs",
+    """        if owner.uid == 0 || owner.process_id == 0 || owner.process_start_time == 0 {
+            return Err(invalid("invalid Linux owner"));
+        }""",
+    """        if owner.process_id == 0 || owner.process_start_time == 0 {
+            return Err(invalid("invalid Linux owner"));
+        }""",
+)
+
 # OpenWrt procd injects LD_PRELOAD=/lib/libsetlbf.so into every service for
 # UBIFS. Permit only that exact root-owned system library; all other LD_*
 # overrides stay rejected.
@@ -574,9 +588,21 @@ sub(
                 None,
             ),""",
     """            Err(error) => {
+                // EvidenceError::Display only carries stage/reason, so walk
+                // the source chain to expose the concrete io error text.
+                let mut chain = String::new();
+                let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+                while let Some(err) = source {
+                    if !chain.is_empty() {
+                        chain.push_str(" <- ");
+                    }
+                    chain.push_str(&err.to_string());
+                    source = err.source();
+                }
                 let agent_error = agent_error(error);
                 tracing::warn!(
                     agent_error_code = agent_error.code.as_str(),
+                    agent_error_chain = %chain,
                     "Linux Agent request failed: {}",
                     agent_error.message
                 );
