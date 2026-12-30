@@ -36,6 +36,27 @@ jobs:
           path: port-assets
           persist-credentials: false
 
+      # Cache only download-heavy, patch-independent assets. `target/` is
+      # intentionally NOT cached: the runner patches the checked-out sources
+      # before building, so incremental artifacts could carry stale patches.
+      - name: 缓存 Rust 工具链与 cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.rustup/settings.toml
+            ~/.cargo/registry
+          key: rust-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: 缓存 OpenWrt SDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sdk
+          key: openwrt-sdk-${{ env.OPENWRT_RELEASE }}-ramips-mt7621-gcc-14.3.0_musl
+
       - name: 安装 Rust 工具链与 rust-src
         run: |
           set -euo pipefail
@@ -56,6 +77,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake ninja-build clang pkg-config zstd
 
       - name: 下载 OpenWrt 25.12.7 SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           SDK="openwrt-sdk-${OPENWRT_RELEASE}-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
