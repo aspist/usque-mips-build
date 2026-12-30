@@ -77,14 +77,12 @@ pub fn apply(previous: &OpenWrtDns, dns_servers: &[IpAddr]) -> io::Result<()> {
     if expected.is_empty() || expected.len() > MAX_SERVERS {
         return Err(unavailable("invalid OpenWrt tunnel DNS server list"));
     }
-    uci(&["-q", "delete", &format!("{DNSMASQ_SECTION}.server")])?;
+    uci_delete_optional(&format!("{DNSMASQ_SECTION}.server"))?;
     for server in &expected {
-        uci(&[
-            "-q",
-            "add_list",
-            &format!("{DNSMASQ_SECTION}.server"),
-            server,
-        ])?;
+        // OpenWrt uci only accepts the assignment form: add_list <key>=<value>.
+        // The split form (<key> <value>) exits 255 with a usage error.
+        let assignment = format!("{DNSMASQ_SECTION}.server={server}");
+        uci(&["-q", "add_list", assignment.as_str()])?;
     }
     uci(&["-q", "set", &format!("{DNSMASQ_SECTION}.noresolv=1")])?;
     uci(&["commit", "dhcp"])?;
@@ -104,14 +102,10 @@ pub fn restore(previous: &OpenWrtDns, dns_servers: &[IpAddr]) -> io::Result<()> 
     if current.servers != expected || current.noresolv.as_deref() != Some("1") {
         return Ok(());
     }
-    uci(&["-q", "delete", &format!("{DNSMASQ_SECTION}.server")])?;
+    uci_delete_optional(&format!("{DNSMASQ_SECTION}.server"))?;
     for server in &previous.servers {
-        uci(&[
-            "-q",
-            "add_list",
-            &format!("{DNSMASQ_SECTION}.server"),
-            server,
-        ])?;
+        let assignment = format!("{DNSMASQ_SECTION}.server={server}");
+        uci(&["-q", "add_list", assignment.as_str()])?;
     }
     match &previous.noresolv {
         Some(value) => {
@@ -122,7 +116,7 @@ pub fn restore(previous: &OpenWrtDns, dns_servers: &[IpAddr]) -> io::Result<()> 
             ])?;
         }
         None => {
-            uci(&["-q", "delete", &format!("{DNSMASQ_SECTION}.noresolv")])?;
+            uci_delete_optional(&format!("{DNSMASQ_SECTION}.noresolv"))?;
         }
     }
     uci(&["commit", "dhcp"])?;
@@ -143,6 +137,22 @@ pub fn inspect_platform(resources: &Resources, plan: &ValidatedTunnelPlan) -> io
 fn uci(args: &[&str]) -> io::Result<()> {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     command::run(Tool::Uci, &args, None).map(|_| ())
+}
+
+/// `uci -q delete` exits 1 (or 4 on some builds) when the option is absent.
+/// Recovery must treat that as "already restored" rather than failing, so the
+/// kill switch can always be released even after a partially applied plan.
+fn uci_delete_optional(key: &str) -> io::Result<()> {
+    match uci(&["-q", "delete", key]) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if usque_ipc::linux_failure::detail(&error)
+                .is_some_and(|detail| matches!(detail.exit_code, Some(1) | Some(4))) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn uci_output(args: &[&str]) -> io::Result<String> {
