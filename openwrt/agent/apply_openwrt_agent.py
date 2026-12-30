@@ -446,7 +446,9 @@ sub(
         table,
         "forward",
         vec![
-            matches(json!({"ct":{"key":"state"}}), json!(["established", "related"])),
+            // nft's JSON delinearizer canonicalizes a bare ct-state list to
+            // {"|": [...]}; guard verification is a strict JSON comparison.
+            matches(json!({"ct":{"key":"state"}}), json!({"|": ["established", "related"]})),
             json!({"accept":null}),
         ],
     ));
